@@ -16,13 +16,15 @@ import rendering
 import review
 import sidebar
 from decisions import Decisions
-from engines import EngineError, run
+from engines import EngineError, desktop_result, run
 from history import HOME, messages, sessions
 
 BASE = HOME / ".mac-pilot"
 ROOT = HOME / "Workspace"
 TEST = BASE / "test"
 ENG = {"C": "Codex", "A": "Claude"}
+PROGRESS_INTERVAL = 5
+HEARTBEAT_INTERVAL = 30
 os.umask(0o077)
 
 
@@ -208,6 +210,7 @@ class Pilot:
         self.jobs = {}
         self.decisions = Decisions(self)
         self.pending = {}
+        self.results = {}
         self.lock = aio.Lock()
 
     def get(self, key):
@@ -232,7 +235,10 @@ class Pilot:
         rich=False,
         groups=(),
         footer="",
+        edit_only=False,
     ):
+        if edit_only and not update:
+            return None
         body = safe(body)[:3500] or "暂无内容"
         codes = [
             (label, secrets.token_hex(12) if cmd else "") for label, cmd in buttons
@@ -268,11 +274,15 @@ class Pilot:
                 for (_, code), (_, cmd) in zip(codes, buttons):
                     if code:
                         self.put(update + ":" + code, cmd)
+                if target:
+                    self.put(update, target, 86400)
                 if title == "Mac Pilot 3 · Mac mini 在线":
                     self.put("board", update)
                 return update
-            except (RuntimeError, ValueError, TimeoutError):
-                print("dashboard patch failed", flush=True)
+            except (RuntimeError, ValueError, OSError, TimeoutError):
+                print("card patch failed", flush=True)
+                if edit_only:
+                    return None
         variants = [build()] if buttons or rich else []
         if buttons:
             variants.append(card(title, body, codes))
@@ -366,6 +376,20 @@ class Pilot:
         send = self.send
         current = self.get("focus")
         target = self.get(reply) if reply else current
+        if origin and cmd.startswith("结果页 "):
+            result = self.results.get(origin)
+            if result and result[0] > time.monotonic():
+                _, title, parts, dest = result
+                await self.show_result(origin, title, parts, dest, int(cmd.split()[1]))
+            else:
+                await send(
+                    "结果页已过期",
+                    "请从会话历史查看完整回复。",
+                    update=origin,
+                    rich=True,
+                    edit_only=True,
+                )
+            return
         if cmd == "查看项目列表":
             cmd = "项目"
         if cmd == "选择窗口截图":
@@ -806,7 +830,7 @@ class Pilot:
         if target == current:
             self.put("focus", target)
         jid = secrets.token_hex(5)
-        await send(
+        mid = await send(
             label,
             "已接收 · "
             + (
@@ -821,11 +845,51 @@ class Pilot:
             [("查看状态", "状态"), ("停止", "停止 " + jid)],
             target,
         )
-        self.start_job(target, e, sid, p, cmd, write, label, jid)
+        self.start_job(target, e, sid, p, cmd, write, label, jid, mid)
 
-    def start_job(self, target, e, sid, p, cmd, write, label, jid):
+    async def restore_progress(self):
+        # Only re-attach a reader. Never re-submit a prompt or restore an approval.
+        saved = self.db.execute(
+            "select id,value from routes where id like 'progress:%' and expiry>?",
+            (time.time(),),
+        ).fetchall()
+        if not saved:
+            return
+        rows = await aio.to_thread(catalog)
+        for route, value in saved:
+            key = route.split(":", 1)[1]
+            data = json.loads(value)
+            if (
+                not key.startswith("C")
+                or key not in rows
+                or self.get(data["mid"]) != key
+            ):
+                continue
+            path = rows[key][1]
+            if str(path) != data["cwd"]:
+                continue
+            self.start_job(
+                key,
+                "C",
+                key[1:],
+                path,
+                "",
+                True,
+                "Codex · " + context_name(path),
+                data["id"],
+                data["mid"],
+                resume=(rows[key][3], data),
+            )
+
+    def start_job(self, target, e, sid, p, cmd, write, label, jid, mid="", resume=None):
         job = self.jobs[target] = dict(
-            id=jid, cwd=p, label=label, stage="思考中", start=time.time(), write=write
+            mid=mid,
+            id=jid,
+            cwd=p,
+            label=label,
+            stage="思考中",
+            start=time.time(),
+            write=write,
         )
 
         def reserve():
@@ -835,34 +899,120 @@ class Pilot:
                 raise EngineError("该项目还有其他任务，本轮未提交，请稍后重试。")
             job["write"] = True
 
+        if resume:
+            job.update(start=resume[1]["start"], desktop=True, resume=resume)
+
+        def remember(client_id, offset):
+            if mid:
+                data = dict(
+                    client_id=client_id,
+                    offset=offset,
+                    mid=mid,
+                    id=jid,
+                    start=job["start"],
+                    cwd=str(p),
+                )
+                self.put(
+                    "progress:" + target,
+                    json.dumps(data),
+                    max(1, job["start"] + 1800 - time.time()),
+                )
+
+        job["remember"] = remember
         job["reserve"] = reserve
         job["ask"] = lambda question: self.decisions.ask(job, question)
         job["task"] = aio.create_task(self.work(target, e, sid, p, cmd, write, job))
 
+    async def show_result(self, mid, title, parts, dest, index=0):
+        buttons = []
+        if len(parts) > 1:
+            if index:
+                buttons.append(("上一页", f"结果页 {index - 1}"))
+            if index + 1 < len(parts):
+                buttons.append(("下一页", f"结果页 {index + 1}"))
+        suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
+        message = await self.send(
+            title + suffix,
+            parts[index],
+            buttons,
+            target=dest,
+            rich=True,
+            update=mid,
+            edit_only=bool(index or mid in self.results),
+        )
+        if message and len(parts) > 1:
+            now = time.monotonic()
+            self.results = {k: v for k, v in self.results.items() if v[0] > now}
+            expires = now + 1800
+            self.results[message] = (expires, title, parts, dest)
+
+            def expire():
+                if self.results.get(message, (None,))[0] == expires:
+                    self.results.pop(message, None)
+
+            aio.get_running_loop().call_later(1800, expire)
+
+    async def progress_card(self, job, lines):
+        elapsed = max(0, int(time.time() - job["start"]))
+        status = f"{job['stage']} · 已运行 {elapsed} 秒"
+        body = "\n\n".join([status, *lines])
+        stop = "停止等待" if job.get("desktop") else "停止"
+        return await self.send(
+            job["label"],
+            body,
+            [("查看状态", "状态"), (stop, "停止 " + job["id"])],
+            update=job["mid"],
+            edit_only=True,
+        )
+
     async def work(self, key, e, sid, p, cmd, write, job):
+        mid = job.get("mid", "")
+        lines = deque(maxlen=3)
+        done = aio.Event()
+
+        def progress(text):
+            text = safe(text).strip()
+            if len(text) > 420:
+                text = text[:419] + "…"
+            if text and (not lines or lines[-1] != text):
+                lines.append(text)
+
+        job["progress"] = progress
+
         async def notify():
-            while True:
-                await aio.sleep(90)
+            previous = (job["stage"], ())
+            updated = time.monotonic()
+            while mid and not done.is_set():
+                try:
+                    await aio.wait_for(done.wait(), 1)
+                    break
+                except TimeoutError:
+                    pass
+                state = (job["stage"], tuple(lines))
+                elapsed = time.monotonic() - updated
+                if elapsed < (
+                    PROGRESS_INTERVAL if state != previous else HEARTBEAT_INTERVAL
+                ):
+                    continue
                 if job["stage"] == "等待选择":
                     continue
-                if key not in self.jobs:
-                    return
-                await self.send(
-                    job["label"],
-                    f"{job['stage']} · 已运行 {int(time.time() - job['start'])} 秒",
-                    [
-                        (
-                            "停止等待" if job.get("desktop") else "停止",
-                            "停止 " + job["id"],
-                        )
-                    ],
-                    key,
-                )
+                if await self.progress_card(job, state[1]):
+                    previous = state
+                updated = time.monotonic()
 
         ticker = aio.create_task(notify())
         dest = key
         try:
-            dest, body = await run(e, sid, p, cmd, write, job)
+            if job.get("resume"):
+                path, data = job["resume"]
+                async with aio.timeout(max(0, job["start"] + 1800 - time.time())):
+                    with path.open("rb") as stream:
+                        stream.seek(data["offset"])
+                        _, body = await desktop_result(
+                            stream, sid, data["client_id"], job
+                        )
+            else:
+                dest, body = await run(e, sid, p, cmd, write, job)
             if self.get("focus") == key:
                 self.select(dest, p)
             if key != dest:
@@ -884,8 +1034,11 @@ class Pilot:
             print("engine failure", type(err).__name__, flush=True)
             body = "任务执行失败。请先检查会话记录，确认执行进度后再重试。"
         finally:
-            ticker.cancel()
+            done.set()
+            self.db.execute("delete from routes where id=?", ("progress:" + key,))
             self.jobs.pop(key, None)
+            # Serialize the last in-flight patch before replacing it with the result.
+            await aio.gather(ticker, return_exceptions=True)
         if job.get("updates"):
             await aio.gather(*job["updates"], return_exceptions=True)
         body = safe(body)
@@ -893,9 +1046,7 @@ class Pilot:
             body[:16000]
             + ("\n\n… 余下内容请查看本机会话。" if len(body) > 16000 else "")
         )
-        for idx, part in enumerate(parts, 1):
-            suffix = f" · {idx}/{len(parts)}" if len(parts) > 1 else ""
-            await self.send(job["label"] + suffix, part, target=dest, rich=True)
+        await self.show_result(mid, job["label"], parts, dest)
 
     async def files(self, p, target, cmd):
         if cmd == "文件":
@@ -995,6 +1146,7 @@ async def main():
     if status["appId"] != (BASE / "app_id").read_text().strip():
         raise RuntimeError("Unexpected Lark application")
     bot = Pilot()
+    await bot.restore_progress()
     first = aio.create_task(listen(bot, "im.message.receive_v1"))
     await aio.sleep(2)
     await aio.gather(first, listen(bot, "card.action.trigger"))

@@ -705,6 +705,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 item=dict(type="UserMessage", client_id="mine"),
             ),
             dict(type="task_complete", turn_id="other", last_agent_message="wrong"),
+            *[
+                dict(
+                    type="item_completed",
+                    turn_id=turn,
+                    item=dict(
+                        type="AgentMessage",
+                        phase="commentary",
+                        content=[dict(type="Text", text=turn)],
+                    ),
+                )
+                for turn in ("other", "ok")
+            ],
             dict(type="task_complete", turn_id="ok", last_agent_message="right"),
         ]
         stream = io.BytesIO(
@@ -713,9 +725,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 for p in rows
             )
         )
+        notes = []
         self.assertEqual(
-            await engines.desktop_result(stream, "orig", "mine", {}), ("orig", "right")
+            await engines.desktop_result(
+                stream, "orig", "mine", {"progress": notes.append}
+            ),
+            ("orig", "right"),
         )
+        self.assertEqual(notes, ["ok"])
 
     async def test_desktop_cancel_and_confirmation(self):
         import asyncio
@@ -796,3 +813,163 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         buttons = dict(self.bot.send.await_args.args[2])
         self.assertEqual(buttons["查看项目列表"], "项目")
         self.assertEqual(buttons["选择窗口截图"], "选择画面")
+
+    async def test_progress_and_final_edit_same_message(self):
+        import asyncio
+        import json
+
+        patched = asyncio.Event()
+        edits = []
+
+        async def api(*args, body):
+            self.assertEqual(args[:3], ("im", "messages", "patch"))
+            self.assertEqual(args[args.index("--message-id") + 1], "mid")
+            edits.append(json.loads(json.loads(body)["content"]))
+            if len(edits) == 1:
+                patched.set()
+                await asyncio.sleep(0.04)
+            return {}
+
+        async def run(*args):
+            emit = args[-1]["progress"]
+            for t in ["first", "second", "third", "password=hidden", "password=hidden"]:
+                emit(t)
+            await asyncio.wait_for(patched.wait(), 2)
+            return "Cdone", "final"
+
+        self.bot.send = pilot.Pilot.send.__get__(self.bot)
+        with (
+            patch.object(pilot, "cli", side_effect=api),
+            patch.object(pilot, "run", side_effect=run),
+            patch.object(pilot, "PROGRESS_INTERVAL", 0),
+        ):
+            self.bot.start_job(
+                "Cnew", "C", "", pilot.TEST, "hello", False, "Codex", "job", "mid"
+            )
+            await self.bot.jobs["Cnew"]["task"]
+        self.assertEqual(len(edits), 2)
+        text = edits[0]["body"]["elements"][0]["text"]["content"]
+        self.assertNotIn("first", text)
+        self.assertIn("second", text)
+        self.assertNotIn("password", text)
+        self.assertEqual(text.count("已隐藏"), 1)
+        self.assertEqual(edits[1]["body"]["elements"][0]["content"], "final")
+        self.assertEqual(self.bot.get("mid"), "Cdone")
+        self.assertFalse(
+            self.bot.db.execute(
+                "SELECT 1 FROM routes WHERE value='停止 job'"
+            ).fetchone()
+        )
+
+    async def test_failed_progress_never_sends(self):
+        self.bot.send = pilot.Pilot.send.__get__(self.bot)
+        with patch.object(pilot, "cli", side_effect=RuntimeError()) as call:
+            await self.bot.progress_card(
+                dict(label="C", id="job", mid="m", start=time.time(), stage="执行中"),
+                ["working"],
+            )
+            call.assert_awaited_once()
+            self.assertEqual(call.await_args.args[2], "patch")
+
+    async def test_inline_results(self):
+        self.bot.send.return_value = "m"
+        await self.bot.show_result("m", "Claude", ["one", "two"], "A1")
+        await self.bot.dispatch("结果页 1", origin="m")
+        args, kw = self.bot.send.await_args
+        self.assertEqual(args[1], "two")
+        self.assertEqual(args[2], [("上一页", "结果页 0")])
+        self.assertEqual(kw["update"], "m")
+        self.assertTrue(kw["edit_only"])
+
+    async def test_progress_sources(self):
+        import engines
+
+        notes = []
+        job = {"progress": notes.append}
+
+        async def codex_events(proc):
+            for phase in ("commentary", "final_answer"):
+                yield dict(
+                    method="item/completed",
+                    params=dict(
+                        item=dict(type="agentMessage", phase=phase, text=phase)
+                    ),
+                )
+            yield dict(
+                method="turn/completed", params=dict(turn=dict(status="completed"))
+            )
+
+        async def claude_events(proc):
+            yield dict(
+                type="assistant",
+                message=dict(
+                    content=[
+                        dict(type=t, text=t) for t in ("thinking", "text", "tool_use")
+                    ]
+                ),
+            )
+            yield dict(type="result", session_id="a", result="done")
+
+        with patch.object(engines, "put", new_callable=AsyncMock):
+            with patch.object(engines, "receive", codex_events):
+                self.assertEqual(
+                    await engines.codex(None, "c", pilot.TEST, "", False, job),
+                    ("c", "final_answer"),
+                )
+            with patch.object(engines, "receive", claude_events):
+                self.assertEqual(
+                    await engines.claude(None, "a", pilot.TEST, "", False, job),
+                    ("a", "done"),
+                )
+        self.assertEqual(notes, ["commentary", "text"])
+
+    async def test_restore_original_turn_without_replay(self):
+        import json
+
+        log = pilot.BASE / "history.jsonl"
+        rows = [
+            dict(
+                type="item_completed",
+                turn_id="t",
+                item=dict(type="UserMessage", client_id="x"),
+            ),
+            dict(
+                type="item_completed",
+                turn_id="t",
+                item=dict(
+                    type="AgentMessage",
+                    phase="final_answer",
+                    content=[dict(type="Text", text="complete")],
+                ),
+            ),
+            dict(type="task_complete", turn_id="t"),
+        ]
+        log.write_text(
+            "".join(json.dumps(dict(type="event_msg", payload=r)) + "\n" for r in rows)
+        )
+        self.bot.put("m", "C1")
+        self.bot.put(
+            "progress:C1",
+            json.dumps(
+                dict(
+                    mid="m",
+                    id="job",
+                    cwd=str(pilot.TEST),
+                    start=time.time(),
+                    offset=0,
+                    client_id="x",
+                )
+            ),
+        )
+        with (
+            patch.object(
+                pilot, "catalog", return_value={"C1": (100, pilot.TEST, "title", log)}
+            ),
+            patch.object(pilot, "run") as run,
+        ):
+            await self.bot.restore_progress()
+            await self.bot.jobs["C1"]["task"]
+            run.assert_not_called()
+        self.assertEqual(self.bot.send.await_args.args[1], "complete")
+        self.assertEqual(self.bot.send.await_args.kwargs["update"], "m")
+        self.assertFalse(self.bot.get("progress:C1"))

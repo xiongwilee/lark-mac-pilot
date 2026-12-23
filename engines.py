@@ -73,6 +73,22 @@ async def receive(proc):
     raise RuntimeError("engine disconnected")
 
 
+def visible_text(item):
+    # Only user-facing text blocks. Never forward reasoning, tools or their output.
+    return "\n".join(
+        b["text"]
+        for b in item.get("content") or []
+        if isinstance(b, dict)
+        and b.get("type") in ("text", "Text")
+        and isinstance(b.get("text"), str)
+    )
+
+
+def report(job, text):
+    if text and job.get("progress"):
+        job["progress"](text)
+
+
 async def claude(proc, sid, cwd, prompt, write, job):
     await put(
         proc,
@@ -122,6 +138,8 @@ async def claude(proc, sid, cwd, prompt, write, job):
             )
         elif typ == "assistant":
             job["stage"] = "分析中"
+            if not d.get("parent_tool_use_id"):
+                report(job, visible_text(d.get("message") or {}))
         elif typ == "result":
             if d.get("is_error"):
                 raise RuntimeError("Claude result error")
@@ -201,10 +219,16 @@ async def desktop_result(stream, sid, client_id, job):
             turn_id = p.get("turn_id")
             job["stage"] = "桌面原会话执行中"
             job["desktop_started"] = True
+            if job.get("remember"):
+                job["remember"](client_id, pos)
         if not turn_id or p.get("turn_id") != turn_id:
             continue
         if p["type"] == "item_completed" and item.get("type") == "AgentMessage":
-            last = item.get("text", "")
+            message = visible_text(item) or item.get("text", "")
+            if item.get("phase") == "commentary":
+                report(job, message)
+            else:
+                last = message
         if p["type"] == "turn_aborted":
             raise EngineError("桌面端已中止本轮，请在原会话检查进度。")
         if p["type"] == "task_complete":
@@ -357,7 +381,10 @@ async def codex(proc, sid, cwd, prompt, write, job):
         elif method == "item/completed":
             item = p["item"]
             if item["type"] == "agentMessage":
-                text = item["text"]
+                if item.get("phase") == "commentary":
+                    report(job, item["text"])
+                else:
+                    text = item["text"]
             if item["type"] == "commandExecution":
                 job["stage"] = "执行检查"
             if item["type"] == "fileChange":
