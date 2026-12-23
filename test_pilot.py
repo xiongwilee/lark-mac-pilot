@@ -471,10 +471,11 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             rows = [i for i, e in enumerate(el) if e["tag"] == "column_set"]
             self.assertEqual([len(el[i]["columns"]) for i in rows], [2, 3, 2, 2])
             self.assertEqual(
-                [el[i - 1]["content"] for i in rows],
-                ["**Agent 切换**", "**会话与项目**", "**截图**", "**任务与测试**"],
+                [e["content"] for e in el if e["tag"] == "markdown"],
+                ["**Agent 切换**", "**截图**", "**任务与测试**"],
             )
-            for i in rows:
+            self.assertEqual(rows[1], rows[0] + 1)
+            for i in rows[1:]:
                 self.assertEqual(el[i + 1]["tag"], "hr")
             controls = [col["elements"][0] for i in rows for col in el[i]["columns"]]
             self.assertEqual(
@@ -557,8 +558,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 )
                 elements = data["body"]["elements"]
                 self.assertNotIn("最近会话", str(elements))
-                self.assertEqual([e["tag"] for e in elements[3:9]], ["column_set"] * 6)
-                self.assertEqual(elements[9]["tag"], "hr")
+                self.assertEqual([e["tag"] for e in elements[3:10]], ["column_set"] * 7)
+                self.assertEqual(elements[10]["tag"], "hr")
+                self.assertEqual([col["weight"] for col in rows_ui[6]], [5, 3, 2])
+                self.assertEqual(elements[9]["flex_mode"], "none")
+                self.assertNotIn("会话与项目", str(elements))
+                self.assertEqual(
+                    buttons[7:10],
+                    [
+                        ("新建会话（项目无关）", "新建会话"),
+                        ("查看项目列表", "项目"),
+                        ("刷新", "状态"),
+                    ],
+                )
                 for row in rows_ui[1:6]:
                     btn = row[0]["elements"][0]
                     self.assertEqual(btn["border_color"], "grey")
@@ -799,7 +811,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 buttons = dict(self.bot.send.await_args.args[2])
                 self.assertNotIn("在项目中新建会话", buttons)
-                await self.bot.dispatch(buttons["新建会话"])
+                await self.bot.dispatch(buttons["新建会话（项目无关）"])
                 key = self.bot.get("focus")
                 root = Path(self.bot.get("dir:" + key))
                 self.assertEqual(root.parent, pilot.BASE / "chats")
@@ -1148,7 +1160,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 previous = agent + "existing"
                 self.bot.select(previous, root)
                 await self.bot.dispatch(menu)
-                action = dict(self.bot.send.await_args.args[2])["新建会话"]
+                action = dict(self.bot.send.await_args.args[2])["新建会话（项目无关）"]
                 self.assertEqual(action, pilot.shortcut("/new"))
                 await self.bot.dispatch(action)
                 key = self.bot.get("focus")
@@ -1163,7 +1175,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_standalone_entry_without_agent(self):
         await self.bot.dispatch("工作台")
-        await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["新建会话"])
+        await self.bot.dispatch(
+            dict(self.bot.send.await_args.args[2])["新建会话（项目无关）"]
+        )
         self.assertFalse(self.bot.get("focus"))
         choices = dict(self.bot.send.await_args.args[2])
         self.assertEqual(set(choices), {"Codex", "Claude"})

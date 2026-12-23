@@ -180,21 +180,27 @@ def rich_card(title, body, codes, *, markdown=True, groups=(), footer=""):
             rows.append((option, []))
         rows[-1][1].append(column)
     if groups:
-        assert sum(size for _, size in groups) == len(columns)
+        assert sum(sum(widths) for _, widths in groups) == len(columns)
         offset = 0
-        for heading, size in groups:
+        for heading, widths in groups:
             elements.append(
                 dict(tag="markdown", content=f"**{heading}**", text_align="left")
             )
-            group = columns[offset : offset + size]
-            width = 2 if heading == "Agent 切换" else size
-            elements.append(
-                dict(tag="column_set", flex_mode="none", columns=group[:width])
-            )
-            for col in group[width:]:
-                elements.append(dict(tag="column_set", flex_mode="none", columns=[col]))
+            for width in widths:
+                row = columns[offset : offset + width]
+                if width == 3 and heading == "Agent 切换":
+                    for column, weight in zip(row, (5, 3, 2)):
+                        column["weight"] = weight
+                        column["elements"][0]["padding"] = "6px 4px 6px 4px"
+                elements.append(
+                    dict(
+                        tag="column_set",
+                        flex_mode="none",
+                        columns=row,
+                    )
+                )
+                offset += width
             elements.append(dict(tag="hr"))
-            offset += size
         if footer:
             elements.append(line(footer, "grey", "notation"))
     for _, cols in rows:

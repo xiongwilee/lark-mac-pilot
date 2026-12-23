@@ -26,7 +26,7 @@ ENG = {"C": "Codex", "A": "Claude"}
 PROGRESS_INTERVAL = 5
 HEARTBEAT_INTERVAL = 30
 HOME_BUTTON = ("回到工作台", "工作台")
-NEW_CHAT_BUTTON = ("新建会话", "新建会话")
+NEW_CHAT_BUTTON = ("新建会话（项目无关）", "新建会话")
 os.umask(0o077)
 
 
@@ -107,7 +107,7 @@ def context_name(path):
 
 def new_button(agent, path):
     if standalone(path):
-        return ("新建会话", f"新建 {ENG[agent]} --standalone")
+        return (NEW_CHAT_BUTTON[0], f"新建 {ENG[agent]} --standalone")
     return ("在项目中新建会话", f"新建 {ENG[agent]} {path}")
 
 
@@ -605,33 +605,40 @@ class Pilot:
                         recent.append((f"{short}\n{detail}", f"进入会话 {key}"))
             else:
                 info.insert(0, "选择项目，或切换 Agent 开始无项目会话。")
+            agents = [
+                (f"当前 {name}", "")
+                if current.startswith(code)
+                else (f"切换到 {name}", f"切换到 {name}")
+                for code, name in ENG.items()
+            ]
             sections = [
                 (
                     "Agent 切换",
                     [
-                        (f"当前 {name}", "")
-                        if current.startswith(code)
-                        else (f"切换到 {name}", f"切换到 {name}")
-                        for code, name in ENG.items()
-                    ]
-                    + recent,
+                        agents,
+                        *[[button] for button in recent],
+                        [NEW_CHAT_BUTTON, ("查看项目列表", "项目"), ("刷新", "状态")],
+                    ],
                 ),
-                (
-                    "会话与项目",
-                    [NEW_CHAT_BUTTON, ("查看项目列表", "项目"), ("刷新", "状态")],
-                ),
-                ("截图", [("全屏截图", "全屏截图"), ("选择窗口截图", "选择画面")]),
+                ("截图", [[("全屏截图", "全屏截图"), ("选择窗口截图", "选择画面")]]),
                 (
                     "任务与测试",
-                    [("等待我回答", "等待我回答"), ("双 Agent 测试", "双 Agent 测试")],
+                    [
+                        [
+                            ("等待我回答", "等待我回答"),
+                            ("双 Agent 测试", "双 Agent 测试"),
+                        ]
+                    ],
                 ),
             ]
             return await send(
                 "Mac Pilot 3 · Mac mini 在线",
                 "\n".join(info),
-                [button for _, buttons in sections for button in buttons],
-                groups=[(heading, len(buttons)) for heading, buttons in sections],
-                footer="新建会话不绑定项目。默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
+                [button for _, rows in sections for row in rows for button in row],
+                groups=[
+                    (heading, [len(row) for row in rows]) for heading, rows in sections
+                ],
+                footer="默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
                 and (
