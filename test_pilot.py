@@ -1,0 +1,798 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pilot
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve()
+        (base / "owner").write_text("owner")
+        (base / "chat").write_text("chat")
+        self.enterContext(patch.object(pilot, "BASE", base))
+        self.enterContext(patch.object(pilot, "HOME", base))
+        self.enterContext(patch.object(pilot, "TEST", base / "test"))
+        pilot.TEST.mkdir()
+        self.bot = pilot.Pilot()
+        self.addCleanup(self.bot.db.close)
+        self.bot.send = AsyncMock()
+        self.event = dict(
+            type="im.message.receive_v1",
+            chat_id="chat",
+            chat_type="p2p",
+            sender_id="owner",
+            sender_type="user",
+            timestamp=str(int(time.time() * 1000)),
+            message_type="text",
+            message_id="mid",
+            content="工作台",
+        )
+
+    async def test_identity(self):
+        for field, value in [
+            ("sender_id", "other"),
+            ("chat_id", "other"),
+            ("chat_type", "group"),
+            ("timestamp", "1"),
+            ("sender_type", "bot"),
+        ]:
+            await self.bot.event({**self.event, field: value})
+        self.bot.send.assert_not_called()
+        await self.bot.event(self.event)
+        await self.bot.event(self.event)
+        self.bot.send.assert_awaited_once()
+
+    async def test_card(self):
+        event = dict(
+            type="card.action.trigger",
+            chat_id="chat",
+            operator_id="owner",
+            timestamp=str(int(time.time() * 1000000)),
+            message_id="m",
+            event_id="e",
+            action_value='{"pilot":"x"}',
+        )
+        self.bot.put("m:x", "工作台", -1)
+        await self.bot.event(event)
+        self.bot.put("m:x", "工作台")
+        await self.bot.event({**event, "operator_id": "other"})
+        await self.bot.event({**event, "message_id": "other"})
+        self.bot.send.assert_not_called()
+        await self.bot.event(event)
+        self.bot.send.assert_awaited_once()
+
+    async def test_write(self):
+        with (
+            patch.object(pilot, "catalog", return_value={}),
+            patch.object(pilot, "run", new_callable=AsyncMock) as run,
+        ):
+            await self.bot.dispatch("新建 Codex test")
+            await self.bot.dispatch("修改 example")
+            code = next(iter(self.bot.pending))
+            run.assert_not_called()
+            await self.bot.dispatch("拒绝 " + code)
+            await self.bot.dispatch("批准 " + code)
+            run.assert_not_called()
+            await self.bot.dispatch("修改 example")
+            code = next(iter(self.bot.pending))
+            run.return_value = ("Ctest", "ok")
+            await self.bot.dispatch("批准 " + code)
+            await next(iter(self.bot.jobs.values()))["task"]
+            await self.bot.dispatch("批准 " + code)
+            run.assert_awaited_once()
+            self.assertTrue(run.await_args.args[4])
+
+    def test_redact(self):
+        self.assertNotIn("secret123", pilot.safe("password=secret123"))
+
+    async def test_reply(self):
+        self.bot.put("focus", "C123")
+        await self.bot.dispatch("hello", "not-known")
+        self.assertEqual(self.bot.send.await_args.args[0], "引用已失效")
+
+    async def test_switch_restores_session(self):
+        self.bot.put("board", "m")
+        with patch.object(pilot, "catalog", return_value={}):
+            await self.bot.dispatch("新建 Claude test")
+            before = self.bot.get("focus")
+            await self.bot.dispatch("切换到 Codex", origin="m")
+            self.assertTrue(self.bot.get("focus").startswith("C"))
+            self.assertEqual(self.bot.send.await_args.kwargs["update"], "m")
+            await self.bot.dispatch("切换到 Claude", origin="m")
+            self.assertEqual(self.bot.get("focus"), before)
+            self.assertIn(("当前 Claude", ""), self.bot.send.await_args.args[2])
+            self.assertTrue(
+                pilot.card("a", "b", [("当前 Claude", "")])["elements"][1]["actions"][
+                    0
+                ]["disabled"]
+            )
+
+    async def test_expired_screenshot(self):
+        with (
+            patch.object(pilot.review, "BASE", pilot.BASE),
+            patch.object(pilot.review, "call", new_callable=AsyncMock) as run,
+        ):
+            await self.bot.dispatch("截取 unknown")
+            run.assert_not_called()
+            self.assertEqual(self.bot.send.await_args.args[0], "选择已过期")
+
+    async def test_changed_window(self):
+        with (
+            patch.object(pilot.review, "BASE", pilot.BASE),
+            patch.object(
+                pilot.review, "mac", new_callable=AsyncMock, return_value="changed"
+            ),
+            patch.object(pilot.review, "upload", new_callable=AsyncMock) as upload,
+        ):
+            self.bot.put("shot:x", '["Mac","Window",{},""]')
+            await self.bot.dispatch("截取 x")
+            upload.assert_not_called()
+            self.assertEqual(self.bot.send.await_args.args[0], "窗口不可用")
+
+    async def test_parallel_decisions(self):
+        import asyncio
+        import time
+
+        self.bot.send.side_effect = lambda title, *a, **kw: kw.get("update") or title[0]
+        jobs = [dict(start=time.time(), stage="run", label=e, id=e) for e in ("C", "A")]
+        question = dict(question="Pick", options=[dict(label="one"), dict(label="two")])
+        tasks = [
+            asyncio.create_task(
+                self.bot.decisions.ask(j, dict(question, multiSelect=j["id"] == "A"))
+            )
+            for j in jobs
+        ]
+        await asyncio.sleep(0)
+
+        async def press(mid, value):
+            code = self.bot.get("question:" + mid)
+            await self.bot.decisions.route("决策 " + code + " " + value, "", mid)
+
+        await press("A", "2")
+        await press("C", "1")
+        await press("C", "2")
+        await press("A", "1")
+        await press("A", "ok")
+        self.assertEqual(
+            await asyncio.wait_for(asyncio.gather(*tasks), 1), [["one"], ["one", "two"]]
+        )
+        self.assertFalse(self.bot.decisions.live)
+        self.assertEqual(jobs[0]["stage"], "run")
+
+    async def test_question_reply_is_not_command(self):
+        import asyncio
+        import time
+
+        self.bot.send.return_value = "q"
+        job = dict(start=time.time(), stage="run", label="C", id="X")
+        task = asyncio.create_task(self.bot.decisions.ask(job, dict(question="Pick")))
+        await asyncio.sleep(0)
+        await self.bot.event({**self.event, "reply_to": "q", "content": "修改 hello"})
+        self.assertEqual(await asyncio.wait_for(task, 1), ["修改 hello"])
+        self.assertFalse(self.bot.pending)
+
+    async def test_approval_not_free_text(self):
+        import asyncio
+        import time
+
+        self.bot.send.return_value = "q"
+        job = dict(start=time.time(), stage="run", label="C", id="X")
+        task = asyncio.create_task(
+            self.bot.decisions.ask(job, dict(question="Write", approval=True))
+        )
+        await asyncio.sleep(0)
+        await self.bot.decisions.route("允许一次", "q", "")
+        self.assertFalse(task.done())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.bot.decisions.live)
+
+    async def test_expire(self):
+        import time
+
+        self.bot.send.return_value = "m"
+        job = dict(start=time.time() - 1801, stage="run", label="C", id="X")
+        with self.assertRaises(TimeoutError):
+            await self.bot.decisions.ask(job, dict(question="Pick"))
+        self.assertFalse(self.bot.decisions.live)
+        self.assertEqual(job["stage"], "run")
+
+    async def test_reopen(self):
+        import asyncio
+        import time
+
+        self.bot.send.side_effect = ["old", "new", "old", "new"]
+        job = dict(start=time.time(), stage="run", label="C", id="X")
+        task = asyncio.create_task(
+            self.bot.decisions.ask(
+                job, dict(question="Pick", options=[dict(label="X")])
+            )
+        )
+        await asyncio.sleep(0)
+        key = self.bot.get("question:old")
+        await self.bot.decisions.route("决策 " + key + " show", "", "menu")
+        await self.bot.decisions.route("决策 " + key + " 1", "", "old")
+        self.assertFalse(task.done())
+        await self.bot.decisions.route("决策 " + key + " 1", "", "new")
+        self.assertEqual(await asyncio.wait_for(task, 1), ["X"])
+
+    async def test_prose_fallback(self):
+        import engines
+
+        self.assertIsNone(engines.text_question("完成\n1. One\n2. Two"))
+        self.assertIsNone(
+            engines.text_question(
+                "操作步骤\n1. 安装\n2. 打开\n这与你想实现的目标不同。"
+            )
+        )
+        with patch.object(engines, "turn", new_callable=AsyncMock) as turn:
+            turn.side_effect = [
+                ("Cunique", "请选择\nA. One\nB. Two"),
+                ("Cunique", "done"),
+            ]
+            result = await engines.run(
+                "C",
+                "",
+                pilot.TEST,
+                "ask",
+                False,
+                dict(ask=AsyncMock(return_value=["B Two"])),
+            )
+            self.assertEqual(result, ("Cunique", "done"))
+            self.assertEqual(turn.await_args.args[1], "unique")
+            self.assertIn("B Two", turn.await_args.args[3])
+
+    def test_long_markdown(self):
+        from rendering import pages
+
+        text = "```swift\n" + "let x = 123\n" * 680 + "```"
+        parts = pages(text)
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(sum(p.count("let x") for p in parts), 680)
+        for part in parts:
+            self.assertTrue(part.startswith("```swift") and part.endswith("```"))
+            self.assertLessEqual(len(part), 3200)
+        table = "| 项 | 结果 |\n|---|---|\n" + "| abc | ok |\n" * 600
+        parts = pages(table)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(p.startswith("| 项 | 结果 |") for p in parts))
+        self.assertEqual(sum(p.count("abc") for p in parts), 600)
+
+    async def test_rich_result(self):
+        import json
+
+        from rendering import SAMPLE, pages
+
+        with patch.object(
+            pilot,
+            "cli",
+            new_callable=AsyncMock,
+            return_value={"data": {"message_id": "m"}},
+        ) as api:
+            await self.bot.__class__.send(
+                self.bot, "Codex", pages(SAMPLE)[0], target="C1", rich=True
+            )
+            card = json.loads(api.await_args.kwargs["body"])
+            self.assertEqual(card["schema"], "2.0")
+            self.assertIn("**建议**", card["body"]["elements"][0]["content"])
+            self.assertEqual(self.bot.get("m"), "C1")
+
+    async def test_choice_fallback(self):
+        import json
+
+        with patch.object(
+            pilot,
+            "cli",
+            new_callable=AsyncMock,
+            side_effect=[RuntimeError(), {"data": {"message_id": "m"}}],
+        ) as api:
+            await self.bot.__class__.send(
+                self.bot, "Claude", "选择", [("选项", "ok")], rich=True
+            )
+            fallback = json.loads(api.await_args.kwargs["body"])
+            code = fallback["elements"][-1]["actions"][0]["value"]["pilot"]
+            self.assertEqual(self.bot.get("m:" + code), "ok")
+
+    def test_disabled_rich_button(self):
+        from rendering import rich_card
+
+        card = rich_card("标题", "<at id=all></at>", [("已选择", "")])
+        self.assertTrue(
+            card["body"]["elements"][-1]["columns"][0]["elements"][0]["disabled"]
+        )
+        self.assertNotIn("<at", card["body"]["elements"][0]["content"])
+
+    def test_no_positional_blue(self):
+        elements = pilot.card("工作台", "说明", [(str(i), "nonce") for i in range(9)])[
+            "elements"
+        ]
+        self.assertTrue(
+            all(b["type"] == "default" for row in elements[1:] for b in row["actions"])
+        )
+
+    async def test_default_screen_and_legacy_picker(self):
+        with patch.object(pilot.review, "review", new_callable=AsyncMock) as review:
+            await self.bot.dispatch("截图")
+            self.assertEqual(review.await_args.args[1], "全屏截图")
+            await self.bot.dispatch("截图", origin="old-card")
+            self.assertEqual(review.await_args.args[1], "选择画面")
+
+    async def test_window_pages(self):
+        import json
+
+        windows = [["Mac", f"App {i}", dict(id=i)] for i in range(22)]
+        with (
+            patch.object(pilot.review, "BASE", pilot.BASE),
+            patch.object(
+                pilot.review,
+                "devices",
+                new_callable=AsyncMock,
+                return_value=(windows, ""),
+            ),
+        ):
+            await self.bot.dispatch("选择画面")
+            buttons = dict(self.bot.send.await_args.args[2])
+            self.assertEqual(buttons["整个主屏幕 · 默认"], "全屏截图")
+            self.assertEqual(len([k for k in buttons if k.startswith("Mac ·")]), 10)
+            await self.bot.dispatch(buttons["下一页"])
+            second = dict(self.bot.send.await_args.args[2])
+            self.assertIn("上一页", second)
+            token = second["Mac · App 10"].split()[1]
+            self.assertEqual(json.loads(self.bot.get("shot:" + token))[2], dict(id=10))
+
+    async def test_screen_upload(self):
+        async def fake(folder, source):
+            self.assertEqual(source, "main-display")
+            (folder / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(16))
+            return "ok"
+
+        with (
+            patch.object(pilot.review, "BASE", pilot.BASE),
+            patch.object(pilot.review, "mac", side_effect=fake),
+            patch.object(pilot.review, "upload", new_callable=AsyncMock) as upload,
+        ):
+            await self.bot.dispatch("截图")
+            upload.assert_awaited_once()
+            self.assertFalse(upload.await_args.args[1].exists())
+
+    async def test_session_title_buttons(self):
+        rows = {
+            f"C{i}": (100 + i, pilot.TEST, f"项目记录 {i}", None) for i in range(23)
+        }
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(
+                pilot, "messages", return_value=[("我", str(i)) for i in range(8)]
+            ),
+        ):
+            await self.bot.dispatch("搜索 项目记录")
+            first = self.bot.send.await_args.args[2]
+            self.assertEqual(len(first), 12)
+            self.assertTrue(first[0][0].startswith("项目记录 0"))
+            await self.bot.dispatch(dict(first)["下一页"])
+            second = self.bot.send.await_args.args[2]
+            self.assertEqual(len(second), 13)
+            await self.bot.dispatch(second[0][1])
+            self.assertFalse(self.bot.get("focus"))
+            detail = dict(self.bot.send.await_args.args[2])
+            await self.bot.dispatch(detail["更早消息"])
+            older = dict(self.bot.send.await_args.args[2])
+            self.assertIn("更新消息", older)
+            await self.bot.dispatch(older["返回列表"])
+            self.assertEqual(self.bot.send.await_args.args[0], "搜索结果 · 2/3")
+            await self.bot.dispatch(detail["继续对话"])
+            self.assertEqual(self.bot.get("focus"), "C10")
+            await self.bot.dispatch("工作台")
+            self.assertIn(("当前 Codex", ""), self.bot.send.await_args.args[2])
+
+    def test_left_aligned_options(self):
+        from rendering import rich_card
+
+        for title, label in [
+            ("最近会话 · 1/2", "标题\nCodex · 无项目"),
+            ("选择窗口截图 · 1/2", "Mac · 窗口"),
+            ("工作台", "当前 Codex"),
+            ("等你选择", "✓ 1 深色"),
+        ]:
+            data = rich_card(title, "内容", [(label, "x")])
+            container = data["body"]["elements"][-1]["columns"][0]["elements"][0]
+            self.assertEqual(container["tag"], "interactive_container")
+            self.assertEqual(container["behaviors"][0]["value"]["pilot"], "x")
+            self.assertTrue(
+                all(el["text"]["text_align"] == "left" for el in container["elements"])
+            )
+
+    async def test_recent_engine_scope(self):
+        rows = {
+            f"{engine}{n}": (100 + n, pilot.TEST, "样例记录", None)
+            for n in range(13)
+            for engine in "AC"
+        }
+        with patch.object(pilot, "catalog", return_value=rows):
+            for engine, other in [("C", "A"), ("A", "C")]:
+                self.bot.select(engine + "1", pilot.TEST)
+                for cmd in ("最近", "最近会话", "历史", "搜索 样例", "列表 10 样例"):
+                    await self.bot.dispatch(cmd)
+                    title, body, buttons = self.bot.send.await_args.args
+                    self.assertIn(pilot.ENG[engine], body)
+                    self.assertIn("13 个会话", body)
+                    choices = [
+                        action for _, action in buttons if action.startswith("查看 ")
+                    ]
+                    self.assertEqual(len(choices), 3 if cmd.startswith("列表") else 10)
+                    self.assertTrue(
+                        all(s.startswith("查看 " + engine) for s in choices)
+                    )
+                await self.bot.dispatch("打开工作台")
+                labels = dict(self.bot.send.await_args.args[2])
+                self.assertIn("当前 " + pilot.ENG[engine], labels)
+                self.assertIn("切换到 " + pilot.ENG[other], labels)
+                self.assertNotIn("Claude Code", str(labels))
+            self.bot.select("C1", pilot.TEST)
+            await self.bot.dispatch("查看 1")
+            self.assertEqual(self.bot.send.await_args.args[0], "会话不可用")
+
+    async def test_empty_scope_is_not_mixed(self):
+        with patch.object(
+            pilot, "catalog", return_value={"A9": (1, pilot.TEST, "test", None)}
+        ):
+            self.bot.select("Cnew", pilot.TEST)
+            await self.bot.dispatch("最近")
+            self.assertIn("没有匹配记录", self.bot.send.await_args.args[1])
+            self.assertEqual(
+                self.bot.send.await_args.args[2],
+                [("按项目查看", "项目"), ("工作台", "工作台")],
+            )
+
+    @patch.object(pilot, "catalog", return_value={})
+    async def test_dashboard_sections(self, _catalog):
+        from rendering import rich_card
+
+        self.bot.select("Ctest", pilot.TEST)
+        for command in ["工作台", "状态", "切换到 Claude"]:
+            await self.bot.dispatch(command)
+            args, kwargs = self.bot.send.await_args
+            title, body, buttons = args
+            data = rich_card(
+                title,
+                body,
+                buttons,
+                markdown=False,
+                groups=kwargs["groups"],
+                footer=kwargs["footer"],
+            )
+            el = data["body"]["elements"]
+            rows = [i for i, e in enumerate(el) if e["tag"] == "column_set"]
+            self.assertEqual([len(el[i]["columns"]) for i in rows], [2, 2, 2, 2])
+            self.assertEqual(
+                [el[i - 1]["content"] for i in rows],
+                ["**Agent 切换**", "**项目与刷新**", "**截图**", "**任务与测试**"],
+            )
+            for i in rows:
+                self.assertEqual(el[i + 1]["tag"], "hr")
+            controls = [col["elements"][0] for i in rows for col in el[i]["columns"]]
+            self.assertEqual(
+                [c["behaviors"][0]["value"]["pilot"] for c in controls],
+                [cmd for _, cmd in buttons],
+            )
+            self.assertEqual(sum(c["disabled"] for c in controls), 1)
+
+    async def test_project_tree(self):
+        paths = [pilot.ROOT / f"Example {i:02}" for i in range(12)]
+        rows = {f"C{i}": (100 - i, paths[10], "Sample", None) for i in range(11)}
+        rows["A1"] = (200, paths[10], "Claude only", None)
+        rows["C12"] = (90, paths[0], "Example 10", None)
+        with (
+            patch.object(
+                pilot,
+                "projects",
+                return_value={p: p.name for p in [paths[10], *paths[:10], paths[11]]},
+            ),
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "HOME", pilot.BASE),
+        ):
+            self.bot.select("Cnew", paths[0])
+            await self.bot.dispatch("项目")
+            buttons = self.bot.send.await_args.args[2]
+            self.assertEqual(
+                len([c for _, c in buttons if c.startswith("项目会话 ")]), 10
+            )
+            self.assertEqual(buttons[0][0], "▸ Example 10 · 11 个会话")
+            await self.bot.dispatch(dict(buttons)["下一页"])
+            second = self.bot.send.await_args.args[2]
+            self.assertEqual(len(second), 4)
+            await self.bot.dispatch(second[0][1])
+            self.assertIn("共 0 个会话", self.bot.send.await_args.args[1])
+            await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["返回项目"])
+            self.assertEqual(self.bot.send.await_args.args[2], second)
+            await self.bot.dispatch(buttons[0][1])
+            self.assertIn("共 11 个会话", self.bot.send.await_args.args[1])
+            await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["下一页"])
+            self.assertEqual(
+                [
+                    cmd.split()[1]
+                    for _, cmd in self.bot.send.await_args.args[2]
+                    if cmd.startswith("查看 ")
+                ],
+                ["C10"],
+            )
+            self.assertEqual(self.bot.get("focus"), "Cnew")
+
+    async def test_board_recent_direct_entry(self):
+        rows = {
+            f"{agent}{i}": (100 - i, pilot.TEST, f"✓ 标题 {i}", None)
+            for i in range(7)
+            for agent in "CA"
+        }
+        self.bot.select("Cnew", pilot.TEST)
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(
+                pilot, "messages", return_value=[("我", str(i)) for i in range(7)]
+            ),
+        ):
+            for cmd, agent in [("工作台", "C"), ("切换到 Claude", "A")]:
+                await self.bot.dispatch(cmd)
+                (title, body, buttons), kw = self.bot.send.await_args
+                self.assertEqual(
+                    [c for _, c in buttons[2:7]],
+                    [f"进入会话 {agent}{i}" for i in range(5)],
+                )
+                data = pilot.rendering.rich_card(
+                    title, body, buttons, groups=kw["groups"]
+                )
+                rows_ui = [
+                    el["columns"]
+                    for el in data["body"]["elements"]
+                    if el["tag"] == "column_set"
+                ]
+                self.assertEqual(
+                    [len(row) for row in rows_ui], [2, 1, 1, 1, 1, 1, 2, 2, 2]
+                )
+                elements = data["body"]["elements"]
+                self.assertNotIn("最近会话", str(elements))
+                self.assertEqual([e["tag"] for e in elements[3:9]], ["column_set"] * 6)
+                self.assertEqual(elements[9]["tag"], "hr")
+                for row in rows_ui[1:6]:
+                    btn = row[0]["elements"][0]
+                    self.assertEqual(btn["border_color"], "grey")
+                    self.assertIn("无项目 ·", btn["elements"][1]["text"]["content"])
+            await self.bot.dispatch(buttons[3][1])
+            self.assertEqual(self.bot.get("focus"), "A1")
+            self.assertIn("已进入会话", self.bot.send.await_args.args[1])
+            await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["更早消息"])
+            self.assertIn(("返回工作台", "工作台"), self.bot.send.await_args.args[2])
+            await self.bot.dispatch("状态")
+            self.assertIn("当前会话 · 无项目", self.bot.send.await_args.args[2][3][0])
+
+    async def test_sidebar_exact_routes_and_removal(self):
+        first = pilot.BASE / "deep" / "folder" / "same"
+        second = pilot.BASE / "other" / "same"
+        paths = {first: "same", second: "same"}
+        self.bot.select("Cnew", pilot.TEST)
+        with (
+            patch.object(pilot.sidebar, "codex", return_value=paths),
+            patch.object(pilot.sidebar, "claude", return_value={}),
+            patch.object(pilot, "catalog", return_value={}),
+        ):
+            await self.bot.dispatch("项目")
+            buttons = self.bot.send.await_args.args[2]
+            self.assertNotEqual(buttons[0][0], buttons[1][0])
+            self.assertIsNone(pilot.resolve_project("same", "C"))
+            await self.bot.dispatch(buttons[0][1])
+            create = dict(self.bot.send.await_args.args[2])["在项目中新建会话"]
+            await self.bot.dispatch(create)
+            self.assertEqual(self.bot.get("dir:" + self.bot.get("focus")), str(first))
+            del paths[first]
+            await self.bot.dispatch(create)
+            self.assertEqual(self.bot.send.await_args.args[0], "未找到项目")
+            await self.bot.dispatch(buttons[0][1])
+            self.assertEqual(self.bot.send.await_args.args[0], "项目不可用")
+
+    def test_codex_live_order(self):
+        import json
+        import sqlite3
+
+        home = pilot.BASE.resolve()
+        (home / ".codex").mkdir()
+        dirs = [home / "one" / "two" / "three", home / "sibling"]
+        for p in dirs:
+            p.mkdir(parents=True)
+        db = sqlite3.connect(home / ".codex/.codex-global-state.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE settings(key,value)")
+        db.execute(
+            "INSERT INTO settings VALUES('local-projects',?)",
+            (json.dumps({p.name: {"rootPaths": [str(p)]} for p in dirs}),),
+        )
+        db.execute(
+            "INSERT INTO settings VALUES('unified-sidebar-project-order-v1',?)",
+            (json.dumps(["codex:project:sibling", "codex:project:three"]),),
+        )
+        db.commit()
+        self.assertEqual(list(pilot.sidebar.codex(home)), dirs[::-1])
+        db.execute("DELETE FROM settings WHERE key LIKE 'unified%'")
+        db.commit()
+        self.assertEqual(list(pilot.sidebar.codex(home)), dirs)
+
+    def test_claude_order_alias_and_archive(self):
+        import json
+
+        home = pilot.BASE.resolve()
+        base = home / "Library/Application Support/Claude"
+        account = "a" * 36
+        sessions = base / "claude-code-sessions" / account / "org"
+        sessions.mkdir(parents=True)
+        (base / "config.json").write_text(
+            json.dumps({"bootSideSessions": {"accountUuid": account}})
+        )
+        folders = [home / "a" / "nested" / name for name in ("repo", "newer", "old")]
+        for i, p in enumerate(folders):
+            p.mkdir(parents=True)
+            (sessions / f"local_{i}.json").write_text(
+                json.dumps(dict(originCwd=str(p), lastActivityAt=i, isArchived=i == 2))
+            )
+        (folders[0] / ".git").mkdir()
+        (folders[0] / ".git/config").write_text(
+            '[remote "origin"]\n url = git@github.com:org/alias.git\n'
+        )
+        with patch.object(
+            pilot.sidebar.subprocess,
+            "check_output",
+            return_value=json.dumps(["org/alias", str(folders[1])]),
+        ):
+            self.assertEqual(
+                list(pilot.sidebar.claude(home).items()),
+                [(folders[0], "alias"), (folders[1], "newer")],
+            )
+
+    async def test_codex_busy_recovery(self):
+        import engines
+
+        async def responses(proc):
+            yield {"id": 1, "result": {}}
+            yield {
+                "id": 2,
+                "error": {
+                    "code": -32600,
+                    "message": "thread abc already has an active writer",
+                },
+            }
+
+        with (
+            patch.object(engines, "receive", responses),
+            patch.object(engines, "put", new_callable=AsyncMock) as sender,
+            patch.object(
+                engines,
+                "desktop_turn",
+                new_callable=AsyncMock,
+                return_value=("orig", "ok"),
+            ) as desktop,
+        ):
+            job = {}
+            self.assertEqual(
+                await engines.codex(None, "orig", pilot.TEST, "msg", False, job),
+                ("orig", "ok"),
+            )
+            desktop.assert_awaited_once_with(None, "orig", pilot.TEST, "msg", job)
+            self.assertEqual(
+                [c.args[1]["method"] for c in sender.await_args_list],
+                ["initialize", "initialized", "thread/resume"],
+            )
+
+    async def test_desktop_identity(self):
+        import io
+        import json
+
+        import engines
+
+        rows = [
+            dict(
+                type="item_completed",
+                turn_id="other",
+                item=dict(type="UserMessage", client_id="someone"),
+            ),
+            dict(type="task_complete", turn_id="other", last_agent_message="wrong"),
+            dict(
+                type="item_completed",
+                turn_id="ok",
+                item=dict(type="UserMessage", client_id="mine"),
+            ),
+            dict(type="task_complete", turn_id="other", last_agent_message="wrong"),
+            dict(type="task_complete", turn_id="ok", last_agent_message="right"),
+        ]
+        stream = io.BytesIO(
+            b"".join(
+                json.dumps(dict(type="event_msg", payload=p)).encode() + b"\n"
+                for p in rows
+            )
+        )
+        self.assertEqual(
+            await engines.desktop_result(stream, "orig", "mine", {}), ("orig", "right")
+        )
+
+    async def test_desktop_cancel_and_confirmation(self):
+        import asyncio
+
+        import engines
+
+        log = pilot.BASE / "test.jsonl"
+        log.touch()
+        job = {"ask": AsyncMock(return_value=["取消"])}
+        with (
+            patch.object(engines, "desktop_history", return_value=(log, "完整访问")),
+            patch.object(engines, "queue_rpc", new_callable=AsyncMock) as queue,
+        ):
+            with self.assertRaises(engines.EngineError):
+                await engines.desktop_turn(None, "orig", pilot.TEST, "test", job)
+            queue.assert_not_called()
+            job["ask"].return_value = ["确认在原会话执行"]
+            queue.side_effect = [{"queuedSubmission": {"id": "q1"}}, {"deleted": True}]
+            with patch.object(
+                engines, "desktop_result", side_effect=asyncio.CancelledError
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await engines.desktop_turn(None, "orig", pilot.TEST, "test", job)
+            self.assertTrue(job["withdrawn"])
+            self.assertEqual(queue.await_args_list[0].kwargs["threadId"], "orig")
+            queue.assert_awaited_with(
+                None, 5, "thread/queue/delete", threadId="orig", queuedSubmissionId="q1"
+            )
+
+    async def test_session_buttons_keep_agent_and_project(self):
+        root = pilot.BASE / "a" / "project name"
+        root.mkdir(parents=True)
+        rows = {"A1": (100, root, "title", None)}
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "messages", return_value=[]),
+            patch.object(pilot.sidebar, "claude", return_value={root: root.name}),
+        ):
+            for cmd in [
+                "查看 A1",
+                "继续 A1",
+                "进入会话 A1",
+                "项目会话 0 0 " + str(root),
+            ]:
+                self.bot.select("A1", root)
+                await self.bot.dispatch(cmd)
+                action = dict(self.bot.send.await_args.args[2])["在项目中新建会话"]
+                self.bot.select("Cnew", pilot.TEST)
+                await self.bot.dispatch(action)
+                key = self.bot.get("focus")
+                self.assertTrue(key.startswith("Anew"))
+                self.assertEqual(self.bot.get("dir:" + key), str(root))
+                self.assertEqual(self.bot.get("dir:A1"), str(root))
+
+    async def test_standalone_chat(self):
+        with (
+            patch.object(
+                pilot, "catalog", return_value={"C1": (100, pilot.TEST, "title", None)}
+            ),
+            patch.object(pilot, "messages", return_value=[]),
+        ):
+            await self.bot.dispatch("进入会话 C1")
+            seen = set()
+            for _ in range(2):
+                buttons = dict(self.bot.send.await_args.args[2])
+                self.assertNotIn("在项目中新建会话", buttons)
+                await self.bot.dispatch(buttons["新建会话"])
+                key = self.bot.get("focus")
+                root = Path(self.bot.get("dir:" + key))
+                self.assertEqual(root.parent, pilot.BASE / "chats")
+                self.assertIn(root, pilot.projects())
+                self.assertNotIn(root, pilot.projects("C"))
+                self.assertNotIn(root, seen)
+                seen.add(root)
+
+    async def test_board_wording(self):
+        await self.bot.dispatch("工作台")
+        buttons = dict(self.bot.send.await_args.args[2])
+        self.assertEqual(buttons["查看项目列表"], "项目")
+        self.assertEqual(buttons["选择窗口截图"], "选择画面")

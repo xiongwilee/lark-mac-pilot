@@ -1,0 +1,449 @@
+"""One interactive subprocess per turn. Never share a protocol stream between jobs."""
+
+import asyncio as aio
+import json
+import os
+import re
+import signal
+import sqlite3
+import tomllib
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+GUIDE = """You are working via Mac Pilot. When you need a user decision, always ask using {tool} and wait for the result, including for follow-up questions. Use concise distinct choices in the user's language. Do not put questions only in final prose. Never request passwords or secrets. Do not ask if the task is already clear."""
+
+
+def command(e, sid, write):
+    if e == "C":
+        args = [
+            "codex",
+            "app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            "features.default_mode_request_user_input=true",
+            "-c",
+            "notify=[]",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            'web_search="disabled"',
+        ]
+        cfg = Path.home() / ".codex/config.toml"
+        if cfg.exists():
+            settings = tomllib.loads(cfg.read_text())
+            for section in ("plugins", "mcp_servers"):
+                for name in settings.get(section, {}):
+                    args += ["-c", f"{section}.{name}.enabled=false"]
+        return args
+    return [
+        "claude",
+        "-p",
+        "--restricted",
+        "--strict-mcp-config",
+        "--tools",
+        "AskUserQuestion,Read,Glob,Grep" + (",Write,Edit" if write else ""),
+        "--permission-mode",
+        "manual",
+        "--permission-prompt-tool",
+        "stdio",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--append-system-prompt",
+        GUIDE.format(tool="AskUserQuestion"),
+        *(["--resume", sid] if sid else []),
+    ]
+
+
+async def put(proc, obj):
+    proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+    await proc.stdin.drain()
+
+
+async def receive(proc):
+    while line := await proc.stdout.readline():
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+    raise RuntimeError("engine disconnected")
+
+
+async def claude(proc, sid, cwd, prompt, write, job):
+    await put(
+        proc,
+        dict(
+            type="user",
+            session_id="",
+            parent_tool_use_id=None,
+            message=dict(role="user", content=prompt),
+        ),
+    )
+    async for d in receive(proc):
+        typ = d.get("type")
+        if typ == "control_request":
+            req = d["request"]
+            data = req.get("input", {})
+            tool = req.get("tool_name")
+            response = dict(
+                behavior="deny",
+                message="Outside current project permissions. Do not retry.",
+            )
+            if req["subtype"] == "can_use_tool":
+                if tool == "AskUserQuestion":
+                    answers = {}
+                    for q in data["questions"]:
+                        values = await job["ask"](q)
+                        answers[q["question"]] = ", ".join(values)
+                    response = dict(
+                        behavior="allow", updatedInput={**data, "answers": answers}
+                    )
+                elif tool in ("Edit", "Write") and write:
+                    f = Path(data.get("file_path", ""))
+                    if (cwd / f).resolve().is_relative_to(cwd):
+                        detail = data.get("new_string", data.get("content", ""))
+                        q = dict(
+                            question=f"{tool} · {f}\n{detail[:1200]}", approval=True
+                        )
+                        if await job["ask"](q) == ["允许一次"]:
+                            response = dict(behavior="allow", updatedInput=data)
+            await put(
+                proc,
+                dict(
+                    type="control_response",
+                    response=dict(
+                        subtype="success", request_id=d["request_id"], response=response
+                    ),
+                ),
+            )
+        elif typ == "assistant":
+            job["stage"] = "分析中"
+        elif typ == "result":
+            if d.get("is_error"):
+                raise RuntimeError("Claude result error")
+            return d["session_id"], d["result"]
+
+
+class EngineError(RuntimeError):
+    """A diagnostic safe to show on the owner's card."""
+
+
+def desktop_history(sid, cwd):
+    base = Path.home() / ".codex"
+    with closing(
+        sqlite3.connect((base / "state_5.sqlite").as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        row = db.execute(
+            "SELECT rollout_path FROM threads WHERE id=? AND cwd=? AND archived=0",
+            (sid, str(cwd)),
+        ).fetchone()
+    if not row or not Path(row[0]).resolve().is_relative_to(base / "sessions"):
+        raise EngineError("原会话或项目已变更，请重新选择。")
+    path = Path(row[0])
+    policy = "未知"
+    with path.open("rb") as f:
+        for line in f:
+            if b'"turn_context"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                if d.get("type") == "turn_context":
+                    policy = (d["payload"].get("sandbox_policy") or {}).get(
+                        "type", "未知"
+                    )
+            except ValueError:
+                continue
+    return path, {
+        "read-only": "只读",
+        "workspace-write": "项目可写",
+        "danger-full-access": "完整访问",
+    }.get(policy, "未知")
+
+
+async def queue_rpc(proc, request, method, **params):
+    await put(proc, dict(id=request, method=method, params=params))
+    async for response in receive(proc):
+        if response.get("id") == request and not response.get("method"):
+            if "error" in response:
+                raise EngineError("桌面队列请求失败，请检查原会话后再试。")
+            return response["result"]
+
+
+async def desktop_result(stream, sid, client_id, job):
+    turn_id = None
+    last = ""
+    while True:
+        pos = stream.tell()
+        line = stream.readline()
+        if not line.endswith(b"\n"):
+            stream.seek(pos)
+            await aio.sleep(0.5)
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "event_msg":
+            continue
+        p = d["payload"]
+        if p.get("thread_id", sid) != sid:
+            continue
+        item = p.get("item") or {}
+        if (
+            p.get("type") == "item_completed"
+            and item.get("type") == "UserMessage"
+            and item.get("client_id") == client_id
+        ):
+            turn_id = p.get("turn_id")
+            job["stage"] = "桌面原会话执行中"
+            job["desktop_started"] = True
+        if not turn_id or p.get("turn_id") != turn_id:
+            continue
+        if p["type"] == "item_completed" and item.get("type") == "AgentMessage":
+            last = item.get("text", "")
+        if p["type"] == "turn_aborted":
+            raise EngineError("桌面端已中止本轮，请在原会话检查进度。")
+        if p["type"] == "task_complete":
+            return sid, p.get(
+                "last_agent_message"
+            ) or last or "桌面任务已结束，请查看原会话。"
+
+
+async def desktop_turn(proc, sid, cwd, prompt, job):
+    path, policy = await aio.to_thread(desktop_history, sid, cwd)
+    choice = await job["ask"](
+        dict(
+            buttonsOnly=True,
+            question=f"在桌面 Codex 原会话继续？上次权限为「{policy}」。实际沿用桌面设置，可能写入文件、联网或使用插件。已有任务时会排队。\n\n{prompt[:300]}",
+            options=[
+                dict(
+                    label="确认在原会话执行",
+                    description="仅本轮。桌面授权弹窗和中止执行需在桌面处理。",
+                )
+            ],
+        )
+    )
+    if choice != ["确认在原会话执行"]:
+        raise EngineError("未提交到桌面。")
+    if job.get("reserve"):
+        job["reserve"]()
+    client_id = str(uuid.uuid4())
+    with path.open("rb") as stream:
+        stream.seek(0, 2)
+        job["desktop"] = True
+        job["stage"] = "等待桌面原会话接收"
+        result = await queue_rpc(
+            proc,
+            4,
+            "thread/queue/add",
+            threadId=sid,
+            clientUserMessageId=client_id,
+            input=[dict(type="text", text=prompt, text_elements=[])],
+        )
+        submission = result["queuedSubmission"]["id"]
+        job["stage"] = "桌面原会话排队中"
+        try:
+            return await desktop_result(stream, sid, client_id, job)
+        except aio.CancelledError:
+            if not job.get("desktop_started"):
+                try:
+                    async with aio.timeout(3):
+                        response = await queue_rpc(
+                            proc,
+                            5,
+                            "thread/queue/delete",
+                            threadId=sid,
+                            queuedSubmissionId=submission,
+                        )
+                        job["withdrawn"] = response.get("deleted", False)
+                except Exception:
+                    pass
+            raise
+
+
+async def codex(proc, sid, cwd, prompt, write, job):
+    async def rpc(i, method, **params):
+        await put(proc, dict(id=i, method=method, params=params))
+
+    await rpc(
+        1,
+        "initialize",
+        clientInfo=dict(name="mac_pilot", version="3.0"),
+        capabilities=dict(experimentalApi=True),
+    )
+    text = ""
+    opening = "thread/resume" if sid else "thread/start"
+    request_id = 2
+    async for d in receive(proc):
+        method = d.get("method")
+        p = d.get("params") or {}
+        i = d.get("id")
+        if not method:
+            if "error" in d:
+                error = d["error"]
+                message = str(error.get("message", "")).lower()
+                if (
+                    i == request_id
+                    and opening == "thread/resume"
+                    and "already has an active writer" in message
+                ):
+                    return await desktop_turn(proc, sid, cwd, prompt, job)
+                stage = {1: "初始化", request_id: "打开会话", 0: "启动任务"}.get(
+                    i, "请求"
+                )
+                raise EngineError(
+                    f"Codex {stage}失败（错误码 {error.get('code', '未知')}）。"
+                )
+            if i == 1:
+                await put(proc, dict(method="initialized"))
+                opts = dict(
+                    cwd=str(cwd),
+                    sandbox="workspace-write" if write else "read-only",
+                    approvalPolicy="never",
+                    developerInstructions=GUIDE.format(tool="request_user_input")
+                    + " For multiple selections prefix the question with [多选] and treat the returned answers as a list.",
+                )
+                if sid:
+                    opts.update(threadId=sid, excludeTurns=True)
+                await rpc(request_id, opening, **opts)
+            if i == request_id:
+                result_id = d["result"]["thread"]["id"]
+                if sid and result_id != sid:
+                    raise EngineError("返回的会话与原会话不一致，未提交任务。")
+                sid = result_id
+                policy = dict(type="readOnly", networkAccess=False)
+                if write:
+                    policy.update(
+                        type="workspaceWrite",
+                        writableRoots=[str(cwd)],
+                        excludeTmpdirEnvVar=True,
+                        excludeSlashTmp=True,
+                    )
+                await rpc(
+                    0,
+                    "turn/start",
+                    threadId=sid,
+                    cwd=str(cwd),
+                    approvalPolicy="never",
+                    sandboxPolicy=policy,
+                    input=[dict(type="text", text=prompt, text_elements=[])],
+                )
+        elif i is not None:
+            if method == "item/tool/requestUserInput":
+                answers = {}
+                for q in p["questions"]:
+                    if q.get("isSecret"):
+                        raise RuntimeError("secret question blocked")
+                    if re.match(r"^\s*(?:\[多选\]|【多选】|多选[:：])", q["question"]):
+                        q = {**q, "multiSelect": True}
+                    answers[q["id"]] = dict(answers=await job["ask"](q))
+                await put(proc, dict(id=i, result=dict(answers=answers)))
+            elif method in (
+                "item/commandExecution/requestApproval",
+                "item/fileChange/requestApproval",
+            ):
+                await put(proc, dict(id=i, result=dict(decision="decline")))
+            elif method == "item/permissions/requestApproval":
+                await put(proc, dict(id=i, result=dict(permissions={}, scope="turn")))
+            else:
+                await put(
+                    proc,
+                    dict(id=i, error=dict(code=-32601, message="Unsupported request")),
+                )
+        elif method == "item/completed":
+            item = p["item"]
+            if item["type"] == "agentMessage":
+                text = item["text"]
+            if item["type"] == "commandExecution":
+                job["stage"] = "执行检查"
+            if item["type"] == "fileChange":
+                job["stage"] = "修改文件"
+        elif method == "turn/completed":
+            if p["turn"]["status"] != "completed":
+                raise RuntimeError("Codex turn failed")
+            return sid, text or "已完成。"
+
+
+async def turn(e, sid, cwd, prompt, write, job):
+    env = {
+        k: os.environ[k]
+        for k in ("HOME", "PATH", "USER", "TMPDIR", "LANG", "LOGNAME")
+        if k in os.environ
+    }
+    proc = await aio.create_subprocess_exec(
+        *command(e, sid, write),
+        cwd=cwd,
+        env=env,
+        stdin=aio.subprocess.PIPE,
+        stdout=aio.subprocess.PIPE,
+        stderr=aio.subprocess.DEVNULL,
+        start_new_session=True,
+        limit=16 * 1024 * 1024,
+    )
+    try:
+        async with aio.timeout(1800):
+            sid, text = await (codex if e == "C" else claude)(
+                proc, sid, cwd, prompt, write, job
+            )
+            return e + sid, text
+    finally:
+        proc.stdin.close()
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                await aio.wait_for(proc.wait(), 1)
+                break
+            except TimeoutError:
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    break
+        await proc.wait()
+
+
+def text_question(text):
+    """Only convert explicit, short, consecutively enumerated choices."""
+    if not text or len(text) > 1800 or "```" in text:
+        return None
+    if not re.search(
+        r"请选择|你选|选哪个|你希望选|你想选|你更倾向|which (?:one|option|do you)|please (?:pick|choose|select)",
+        text,
+        re.I,
+    ):
+        return None
+    choices = re.findall(
+        r"(?m)^\s*(?:[-*] )?\*{0,2}([1-9A-F])[.、)）:：]\s*(.+?)$", text
+    )
+    if not 2 <= len(choices) <= 6:
+        return None
+    order = "".join(label for label, _ in choices)
+    if not ("123456".startswith(order) or "ABCDEF".startswith(order)):
+        return None
+    if any(len(v) > 120 for _, v in choices):
+        return None
+    return dict(
+        question=text,
+        enumerated=True,
+        multiSelect="多选" in text or "select all" in text.lower(),
+        options=[dict(label=k + " " + v.replace("**", "")) for k, v in choices],
+    )
+
+
+async def run(e, sid, cwd, prompt, write, job):
+    async with aio.timeout(1800):
+        for attempt in range(5):
+            key, text = await turn(e, sid, cwd, prompt, write, job)
+            question = text_question(text)
+            if not question or attempt == 4:
+                break
+            values = await job["ask"](question)
+            sid = key[1:]
+            prompt = (
+                "我对上一条问题的回答是："
+                + "、".join(values)
+                + "。请在原任务范围内继续。"
+            )
+        return key, text

@@ -1,0 +1,1004 @@
+import asyncio as aio
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import time
+from collections import deque
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import rendering
+import review
+import sidebar
+from decisions import Decisions
+from engines import EngineError, run
+from history import HOME, messages, sessions
+
+BASE = HOME / ".mac-pilot"
+ROOT = HOME / "Workspace"
+TEST = BASE / "test"
+ENG = {"C": "Codex", "A": "Claude"}
+os.umask(0o077)
+
+
+def safe(text):
+    text = re.sub(
+        r"(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
+        "[已隐藏]",
+        text,
+    )
+    return re.sub(
+        r'(?i)(?:sk-|ghp_|gho_|github_pat_|xox[bap]-)[\w-]{8,}|(?:password|secret|token|api[_-]?key|authorization|密码|密钥)["\s:=]+[^\n]+',
+        "[已隐藏]",
+        text,
+    )
+
+
+def standalone(path):
+    return (
+        path == TEST
+        or path.parent == BASE / "chats"
+        or path.is_relative_to(
+            HOME / "Library/Application Support/Claude/scratch-workspaces"
+        )
+        or (
+            path.is_relative_to(HOME / "Documents/Codex")
+            and path in sidebar.projectless(HOME)
+        )
+    )
+
+
+def context_name(path):
+    return "无项目" if standalone(path) else path.name
+
+
+def new_button(agent, path):
+    if standalone(path):
+        return ("新建会话", f"新建 {ENG[agent]} --standalone")
+    return ("在项目中新建会话", f"新建 {ENG[agent]} {path}")
+
+
+def new_directory():
+    root = BASE / "chats"
+    root.mkdir(mode=0o700, exist_ok=True)
+    if root.resolve() != root:
+        raise ValueError("Invalid chat directory")
+    return Path(tempfile.mkdtemp(prefix="chat-", dir=root))
+
+
+def projects(engine="", ordered=False):
+    result = {}
+    if engine != "A":
+        result.update(sidebar.codex(HOME))
+    if engine != "C":
+        for path, name in sidebar.claude(HOME, ordered).items():
+            result.setdefault(path, name)
+    if not engine:
+        result[TEST] = "test"
+        for path in sidebar.projectless(HOME):
+            result.setdefault(path, "无项目")
+        for path in (BASE / "chats").glob("chat-*"):
+            if sidebar.usable(path):
+                result[path] = "无项目"
+    return result
+
+
+def resolve_project(name, engine):
+    if name == "test":
+        return TEST
+    # Button routes carry an exact path. Never accept a path outside the live roots.
+    if name.startswith("/"):
+        path = Path(name)
+        return path if path in projects() else None
+    matches = [
+        p
+        for p, label in projects(engine, ordered=True).items()
+        if name in (p.name, label)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def project_index(engine, rows):
+    paths = projects(engine, ordered=True)
+    counts = dict.fromkeys(paths, 0)
+    for key, (_, path, _, _) in rows.items():
+        if path in counts and (not engine or key.startswith(engine)):
+            counts[path] += 1
+    return list(paths.items()), counts
+
+
+def catalog():
+    rows = {}
+    allowed = set(projects())
+    dirs = {}
+    dbpath = HOME / ".codex/state_5.sqlite"
+    if dbpath.exists():
+        with closing(sqlite3.connect(dbpath.as_uri() + "?mode=ro", uri=True)) as db:
+            dirs = dict(
+                db.execute("select rollout_path,cwd from threads where archived=0")
+            )
+    for ts, e, _, title, p in sessions():
+        if e == "C":
+            cwd = dirs.get(str(p))
+            sid = p.stem[-36:]
+        else:
+            sid = p.stem
+            cwd = None
+            with p.open(errors="replace") as f:
+                for i, line in enumerate(f):
+                    if i > 100:
+                        break
+                    try:
+                        cwd = json.loads(line).get("cwd")
+                    except ValueError:
+                        continue
+                    if cwd:
+                        break
+        if not cwd or not re.fullmatch("[0-9a-f-]{36}", sid):
+            continue
+        directory = Path(cwd).resolve()
+        if directory not in allowed:
+            continue
+        rows[e + sid] = (ts, directory, title, p)
+    return dict(sorted(rows.items(), key=lambda r: r[1][0], reverse=True))
+
+
+def card(title, body, buttons):
+    elements = [{"tag": "div", "text": {"tag": "plain_text", "content": body}}]
+    for i in range(0, len(buttons), 3):
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": label},
+                        "value": {"pilot": nonce},
+                        "type": "default",
+                        **({"disabled": True} if not nonce else {}),
+                    }
+                    for label, nonce in buttons[i : i + 3]
+                ],
+            }
+        )
+    return {
+        "config": {"update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "blue",
+        },
+        "elements": elements,
+    }
+
+
+async def cli(*args, body=None):
+    p = await aio.create_subprocess_exec(
+        "lark-cli",
+        *args,
+        stdin=aio.subprocess.PIPE,
+        stdout=aio.subprocess.PIPE,
+        stderr=aio.subprocess.DEVNULL,
+    )
+    try:
+        out, _ = await aio.wait_for(p.communicate(body), 35)
+    except TimeoutError:
+        p.kill()
+        await p.wait()
+        raise
+    if p.returncode:
+        raise RuntimeError("Lark CLI")
+    return json.loads(out)
+
+
+class Pilot:
+    def __init__(self):
+        self.owner = (BASE / "owner").read_text().strip()
+        self.chat = (BASE / "chat").read_text().strip()
+        if not self.owner or not self.chat:
+            raise RuntimeError("Missing owner or private chat ID")
+        self.db = sqlite3.connect(BASE / "routes.db", isolation_level=None)
+        self.db.execute(
+            "create table if not exists routes(id text primary key, value text, expiry real)"
+        )
+        self.jobs = {}
+        self.decisions = Decisions(self)
+        self.pending = {}
+        self.lock = aio.Lock()
+
+    def get(self, key):
+        row = self.db.execute(
+            "select value from routes where id=? and expiry>?", (key, time.time())
+        ).fetchone()
+        return row[0] if row else ""
+
+    def put(self, key, value, ttl=1800):
+        self.db.execute(
+            "insert or replace into routes values(?,?,?)",
+            (key, value, time.time() + ttl),
+        )
+
+    async def send(
+        self,
+        title,
+        body,
+        buttons=(),
+        target="",
+        update="",
+        rich=False,
+        groups=(),
+        footer="",
+    ):
+        body = safe(body)[:3500] or "暂无内容"
+        codes = [
+            (label, secrets.token_hex(12) if cmd else "") for label, cmd in buttons
+        ]
+
+        def build():
+            if rich or buttons:
+                return rendering.rich_card(
+                    title, body, codes, markdown=rich, groups=groups, footer=footer
+                )
+            return card(title, body, codes)
+
+        if update:
+            try:
+                await cli(
+                    "im",
+                    "messages",
+                    "patch",
+                    "--as",
+                    "bot",
+                    "--message-id",
+                    update,
+                    "--data",
+                    "-",
+                    body=json.dumps(
+                        {"content": json.dumps(build(), ensure_ascii=False)}
+                    ).encode(),
+                )
+                self.db.execute(
+                    "delete from routes where substr(id,1,?)=?",
+                    (len(update) + 1, update + ":"),
+                )
+                for (_, code), (_, cmd) in zip(codes, buttons):
+                    if code:
+                        self.put(update + ":" + code, cmd)
+                if title == "Mac Pilot 3 · Mac mini 在线":
+                    self.put("board", update)
+                return update
+            except (RuntimeError, ValueError, TimeoutError):
+                print("dashboard patch failed", flush=True)
+        variants = [build()] if buttons or rich else []
+        if buttons:
+            variants.append(card(title, body, codes))
+        variants.append({"text": title + "\n" + body})
+        for payload in variants:
+            interactive = "text" not in payload
+            try:
+                result = await cli(
+                    "im",
+                    "+messages-send",
+                    "--as",
+                    "bot",
+                    "--chat-id",
+                    self.chat,
+                    "--msg-type",
+                    "interactive" if interactive else "text",
+                    "--content",
+                    "-",
+                    "--idempotency-key",
+                    secrets.token_hex(12),
+                    body=json.dumps(payload, ensure_ascii=False).encode(),
+                )
+                mid = result["data"]["message_id"]
+                if interactive and title == "Mac Pilot 3 · Mac mini 在线":
+                    self.put("board", mid)
+                    self.put("board:" + mid, "1")
+                if target:
+                    self.put(mid, target, 86400)
+                for (_, code), (_, cmd) in zip(codes, buttons):
+                    if code:
+                        self.put(mid + ":" + code, cmd, 1800)
+                print("sent", title.split(" · ")[0], interactive, flush=True)
+                return mid
+            except Exception:
+                print("delivery error", interactive, flush=True)
+                if not interactive:
+                    raise
+
+    async def event(self, d):
+        iscard = d.get("type") == "card.action.trigger"
+        if (
+            d.get("chat_id") != self.chat
+            or d.get("operator_id" if iscard else "sender_id") != self.owner
+        ):
+            return
+        stamp = int(d.get("timestamp", 0))
+        if abs(time.time() - stamp / (1000000 if stamp > 10**15 else 1000)) > 300:
+            return
+        if iscard:
+            val = d["action_value"]
+            token = (json.loads(val) if isinstance(val, str) else val).get("pilot", "")
+            cmd = self.get(d["message_id"] + ":" + token)
+            if not cmd:
+                return
+            uid = d["event_id"]
+        else:
+            if (
+                d.get("type"),
+                d.get("chat_type"),
+                d.get("sender_type"),
+                d.get("message_type"),
+            ) != ("im.message.receive_v1", "p2p", "user", "text"):
+                return
+            cmd = d["content"].strip()
+            uid = d["message_id"]
+        if not uid or not cmd or self.get("seen:" + uid):
+            return
+        self.put("seen:" + uid, "1", 86400)
+        self.db.execute("delete from routes where expiry<?", (time.time(),))
+        print("received", "card" if iscard else "text", flush=True)
+        origin = d["message_id"] if iscard else ""
+        reply = d.get("reply_to", "")
+        if await self.decisions.route(cmd, reply, origin):
+            return
+        await self.dispatch(cmd, reply, origin)
+
+        if cmd.startswith(("新建 ", "继续 ", "进入会话 ")) or cmd in (
+            "退出",
+            "新建会话",
+        ):
+            if board := self.get("board"):
+                await self.dispatch("状态", origin=board)
+
+    def select(self, key, p):
+        self.put("focus", key)
+        self.put("label:" + key, ENG[key[0]] + " · " + context_name(p), 86400)
+        self.put("dir:" + key, str(p), 86400)
+        self.put("last:" + str(p) + ":" + key[0], key, 86400)
+
+    async def dispatch(self, cmd, reply="", origin=""):
+        send = self.send
+        current = self.get("focus")
+        target = self.get(reply) if reply else current
+        if cmd == "查看项目列表":
+            cmd = "项目"
+        if cmd == "选择窗口截图":
+            cmd = "选择画面"
+        if cmd == "新建会话":
+            if not current:
+                return await send(
+                    "新建会话",
+                    "选择 Agent，使用独立目录。",
+                    [(name, f"新建 {name} --standalone") for name in ENG.values()],
+                )
+            cmd = f"新建 {ENG[current[0]]} --standalone"
+        # Old "截图" callbacks opened a picker. Do not expand what they capture.
+        if cmd == "截图":
+            cmd = "选择画面" if origin else "全屏截图"
+        if cmd in (
+            "全屏截图",
+            "截全屏",
+            "选择画面",
+            "窗口",
+            "窗口截图",
+            "模拟器截图",
+        ) or cmd.startswith(("截图 ", "截图页 ", "截取 ")):
+            return await review.review(self, cmd, target, safe)
+        if cmd == "格式测试":
+            return await send(
+                "Mac Pilot · 格式测试",
+                rendering.pages(rendering.SAMPLE)[0],
+                [("选择窗口截图", "选择画面"), ("工作台", "工作台")],
+                rich=True,
+            )
+        if cmd in ("双 Agent 测试", "双引擎测试"):
+            if any(j["cwd"] == TEST for j in self.jobs.values()):
+                return await send("测试正在进行", "请发送「等待我回答」查看问题。")
+            await send(
+                "Mac Pilot 3 · 交互测试",
+                "两个 Agent 将在测试目录各问一个问题。请选择后等待各自回执。只读测试，不切换当前会话。",
+            )
+            for e, question in [
+                (
+                    "C",
+                    "使用 request_user_input 工具让我单选一个界面主题，选项为浅色、深色。收到选择后仅回复「主题：」加选中值。",
+                ),
+                (
+                    "A",
+                    "使用 AskUserQuestion 工具，multiSelect 为 true，让我多选要检查的界面项：字号、间距、对比度。收到回答后仅回复「检查项：」和所有选中值。",
+                ),
+            ]:
+                key = e + "new" + secrets.token_hex(8)
+                self.put("dir:" + key, str(TEST), 86400)
+                self.start_job(
+                    key,
+                    e,
+                    "",
+                    TEST,
+                    "只做问答测试，不使用文件或命令工具。" + question,
+                    False,
+                    ENG[e] + " · 测试",
+                    secrets.token_hex(5),
+                )
+            return
+        switch = {
+            "切换到 Codex": "C",
+            "切换到 Claude": "A",
+            "切换到Claude": "A",
+            # Legacy cards still send the former label.
+            "切换到 Claude Code": "A",
+            "切换到Codex": "C",
+            "切换到Claude Code": "A",
+        }
+        if cmd in switch:
+            e = switch[cmd]
+            directory = self.get("dir:" + current)
+            if current and not directory:
+                row = (await aio.to_thread(catalog)).get(current)
+                if not row:
+                    return await send("项目不可用", "请重新选择项目。")
+                directory = str(row[1])
+            p = Path(directory) if directory else new_directory()
+            if p not in await aio.to_thread(projects):
+                return await send("项目不可用", "请重新选择项目。")
+            if current:
+                self.select(current, p)
+            key = self.get("last:" + str(p) + ":" + e)
+            key = self.get("alias:" + key) or key
+            if not key or (
+                not key[1:].startswith("new")
+                and key not in await aio.to_thread(catalog)
+            ):
+                key = e + "new" + secrets.token_hex(8)
+            self.select(key, p)
+            current = key
+            origin = origin or self.get("board")
+            cmd = "状态"
+        if cmd in (
+            "工作台",
+            "打开工作台",
+            "打开工作台。",
+            "打开 Mac Pilot 工作台",
+            "帮助",
+            "菜单",
+            "状态",
+            "Mac Pilot",
+            "/start",
+            "测试",
+        ):
+            disk = shutil.disk_usage(HOME).free // 2**30
+            info = [
+                f"运行 {len(self.jobs)} 项 · 可用空间 {disk} GB · 负载 {os.getloadavg()[0]:.1f}"
+            ]
+            for key, j in self.jobs.items():
+                info.append(
+                    f"{j['label']} · {j['stage']} · {int(time.time() - j['start'])} 秒"
+                )
+            recent = []
+            if current:
+                info.insert(0, "当前 · " + self.get("label:" + current))
+                try:
+                    records = await aio.to_thread(catalog)
+                except (OSError, sqlite3.Error, ValueError):
+                    records = {}
+                    info.append("会话暂时无法读取，请刷新。")
+                for key, (ts, path, title, _) in records.items():
+                    if key[0] != current[0]:
+                        continue
+                    title = safe(" ".join(title.split())) or "未命名会话"
+                    short = title[:32] + "…" if len(title) > 32 else title
+                    stamp = datetime.fromtimestamp(ts).strftime("%m/%d %H:%M")
+                    detail = f"{safe(context_name(path))} · {stamp}"
+                    if key == current:
+                        detail = "当前会话 · " + detail
+                        info.insert(1, "会话 · " + short)
+                    if len(recent) < 5:
+                        recent.append((f"{short}\n{detail}", f"进入会话 {key}"))
+            else:
+                info.insert(0, "选择项目，或切换 Agent 开始无项目会话。")
+            sections = [
+                (
+                    "Agent 切换",
+                    [
+                        (f"当前 {name}", "")
+                        if current.startswith(code)
+                        else (f"切换到 {name}", f"切换到 {name}")
+                        for code, name in ENG.items()
+                    ]
+                    + recent,
+                ),
+                (
+                    "项目与刷新",
+                    [("查看项目列表", "项目"), ("刷新", "状态")],
+                ),
+                ("截图", [("全屏截图", "全屏截图"), ("选择窗口截图", "选择画面")]),
+                (
+                    "任务与测试",
+                    [("等待我回答", "等待我回答"), ("双 Agent 测试", "双 Agent 测试")],
+                ),
+            ]
+            return await send(
+                "Mac Pilot 3 · Mac mini 在线",
+                "\n".join(info),
+                [button for _, buttons in sections for button in buttons],
+                groups=[(heading, len(buttons)) for heading, buttons in sections],
+                footer="默认只读。发送「修改 任务内容」申请写入，发送「退出」结束会话。",
+                update=origin
+                if cmd == "状态"
+                and (
+                    origin == self.get("board")
+                    or origin
+                    and self.get("board:" + origin)
+                )
+                else "",
+            )
+        if cmd == "退出":
+            self.put("focus", "")
+            self.pending.clear()
+            return await send("Mac Pilot", "已退出，运行中的任务会继续。")
+        if cmd == "按项目查看" or cmd == "项目" or cmd.startswith("项目 "):
+            engine = current[:1]
+            paths, counts = await aio.to_thread(
+                lambda: project_index(engine, catalog())
+            )
+            size = 10
+            total = max(1, (len(paths) + size - 1) // size)
+            n = int(cmd[2:]) if cmd[2:].strip().isdecimal() else 0
+            n = min(n // size, total - 1) * size
+            buttons = []
+            for p, label in paths[n : n + size]:
+                if sum(other == label for _, other in paths) > 1:
+                    label = f"{label} · {p.parent}"
+                buttons.append(
+                    (f"▸ {safe(label)} · {counts[p]} 个会话", f"项目会话 {n} 0 {p}")
+                )
+            if n:
+                buttons.append(("上一页", f"项目 {n - size}"))
+            if n + size < len(paths):
+                buttons.append(("下一页", f"项目 {n + size}"))
+            buttons.append(("工作台", "工作台"))
+            return await send(
+                f"选择项目 · {n // size + 1}/{total}",
+                f"{ENG.get(engine, '全部 Agent')} · 点项目展开会话或新建对话。",
+                buttons,
+            )
+        if cmd.startswith("选择 "):
+            name = cmd[3:]
+            return await send(
+                "项目 · " + Path(name).name,
+                "选择 Agent 或查看项目历史。",
+                [
+                    ("Codex", "新建 Codex " + name),
+                    ("Claude", "新建 Claude " + name),
+                    ("历史", "项目会话 0 0 " + name),
+                ],
+            )
+        rows = await aio.to_thread(catalog)
+        if cmd in ("最近", "最近会话", "历史", "历史会话") or cmd.startswith(
+            ("搜索 ", "列表 ", "项目会话 ")
+        ):
+            start, q = 0, ""
+            project = None
+            if cmd.startswith("项目会话 "):
+                parts = cmd.split(" ", 3)
+                if len(parts) != 4 or not all(x.isdecimal() for x in parts[1:3]):
+                    return await send("项目不可用", "请重新选择项目。")
+                _, parent, offset, name = parts
+                project = await aio.to_thread(resolve_project, name, current[:1])
+                if not project:
+                    return await send("项目不可用", "请重新选择项目。")
+                start = int(offset)
+            if cmd.startswith("搜索 "):
+                q = cmd[3:].strip()
+            if cmd.startswith("列表 "):
+                num, _, q = cmd[3:].partition(" ")
+                start = int(num) if num.isdecimal() else 0
+                q = q.strip()
+            engine = current[:1]
+            scope = ENG.get(engine, "全部 Agent")
+            keys = [
+                k
+                for k, (_, p, t, _) in rows.items()
+                if (not engine or k.startswith(engine))
+                and (project is None or p == project)
+                and q.casefold() in (p.name + " " + t).casefold()
+            ]
+            size = 10
+            total = max(1, (len(keys) + size - 1) // size)
+            start = min(start // size, total - 1) * size
+            buttons = []
+            back = secrets.token_hex(8)
+
+            def page(index):
+                if project:
+                    return f"项目会话 {parent} {index} {project}"
+                return f"列表 {index} {q}"
+
+            self.put("return:" + back, page(start))
+            for i, k in enumerate(keys[start : start + size], 1):
+                ts, p, t, _ = rows[k]
+                title = safe(" ".join(t.split())) or "未命名会话"
+                time_label = datetime.fromtimestamp(ts).strftime("%m/%d %H:%M")
+                label = f"{title}\n{ENG[k[0]]} · {safe(context_name(p))[:20]} · {time_label}"
+                self.put("num:" + str(i), k)
+                buttons.append((label, f"查看 {k} 0 {back}"))
+            for i in range(len(buttons) + 1, size + 1):
+                self.put("num:" + str(i), "")
+            if start:
+                buttons.append(("上一页", page(start - size)))
+            if start + size < len(keys):
+                buttons.append(("下一页", page(start + size)))
+            if project:
+                if engine:
+                    buttons.append(new_button(engine, project))
+                else:
+                    buttons.append(("在项目中新建会话", f"选择 {project}"))
+                buttons.append(("返回项目", f"项目 {parent}"))
+                return await send(
+                    f"项目会话 · {project.name} · {start // size + 1}/{total}",
+                    f"{scope} · 共 {len(keys)} 个会话。"
+                    + ("点标题查看历史。" if keys else "可在下方新建对话。"),
+                    buttons,
+                )
+            if not q:
+                buttons.append(("按项目查看", "项目"))
+            buttons.append(("工作台", "工作台"))
+            heading = "搜索结果" if q else "最近会话"
+            return await send(
+                f"{heading} · {start // size + 1}/{total}",
+                f"**{scope}** · 共 {len(keys)} 个会话，点标题查看历史消息。"
+                if keys
+                else f"**{scope}** · 没有匹配记录。可在工作台切换 Agent。",
+                buttons,
+                rich=True,
+            )
+        if cmd.startswith("新建 "):
+            parts = cmd.split(" ", 2)
+            if len(parts) != 3:
+                return await send("请选择项目", "发送「查看项目列表」或「新建会话」。")
+            _, engine, name = parts
+            e = {"codex": "C", "claude": "A"}.get(engine.lower())
+            p = (
+                new_directory()
+                if e and name == "--standalone"
+                else await aio.to_thread(resolve_project, name, e)
+            )
+            if not p or not e:
+                return await send("未找到项目", "发送「项目」选择。")
+            target = e + "new" + secrets.token_hex(8)
+            self.put("dir:" + target, str(p), 86400)
+            label = ENG[e] + " · " + context_name(p)
+            self.select(target, p)
+            return await send(
+                label,
+                "已就绪，发第一条消息开始新会话。默认只读，输入「修改 任务内容」可申请本轮写入。",
+                [new_button(e, p)],
+                target=target,
+            )
+        if cmd.startswith(("查看 ", "继续 ", "进入会话 ")):
+            parts = cmd.split()
+            k = parts[1]
+            if k.isdigit():
+                k = self.get("num:" + k)
+                if current and not k.startswith(current[0]):
+                    k = ""
+            if k not in rows:
+                return await send("会话不可用", "请重新打开最近会话。")
+            ts, p, title, file = rows[k]
+            label = ENG[k[0]] + " · " + context_name(p)
+            if parts[0] == "继续":
+                self.select(k, p)
+                return await send(
+                    label,
+                    "已切换，直接发消息即可继续。\n" + title,
+                    [new_button(k[0], p)],
+                    target=k,
+                )
+            offset = min(5000, max(0, int(parts[2]))) if len(parts) > 2 else 0
+            hist = await aio.to_thread(
+                lambda: list(deque(messages(file, k[0]), maxlen=offset + 5))
+            )
+            if offset:
+                hist = hist[:-offset]
+            back = parts[3] if len(parts) > 3 else ""
+            direct = parts[0] == "进入会话"
+            if direct:
+                self.select(k, p)
+                back = "board"
+            active = back == "board" and (direct or current == k)
+            buttons = (
+                [("返回工作台", "工作台")]
+                if active
+                else [
+                    ("继续对话", "继续 " + k),
+                    ("返回列表", self.get("return:" + back) or "最近"),
+                ]
+            )
+            if len(hist) > 4:
+                buttons.append(("更早消息", f"查看 {k} {offset + 4} {back}"))
+            if offset:
+                buttons.append(("更新消息", f"查看 {k} {max(0, offset - 4)} {back}"))
+            buttons.append(new_button(k[0], p))
+            preview = "\n\n---\n\n".join(
+                "**"
+                + w
+                + "**\n"
+                + rendering.pages(b, 720)[0]
+                + ("… " if len(b) > 720 else "")
+                for w, b in hist[-4:]
+            )
+            return await send(
+                label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
+                ("已进入会话，直接发消息即可继续。\n\n" if active else "")
+                + "**"
+                + (" ".join(title.split()) or "未命名会话")
+                + "**\n\n"
+                + (preview or "暂无可显示的历史消息。"),
+                buttons,
+                k,
+                rich=True,
+            )
+        if reply and not target:
+            return await send("引用已失效", "请重新选择会话。")
+        write = False
+        if cmd.startswith(("批准 ", "拒绝 ")):
+            req = self.pending.pop(cmd.split()[1], None)
+            if not req or req[0] < time.time():
+                return await send("申请失效", "请重新申请。")
+            if cmd.startswith("拒绝"):
+                return await send("已拒绝", "没有执行。")
+            _, target, cmd = req
+            write = True
+        if cmd.startswith("停止 "):
+            job = next((j for j in self.jobs.values() if j["id"] == cmd[3:]), None)
+            if job:
+                job["task"].cancel()
+            else:
+                await send("任务已结束", "无需停止。")
+            return
+        if not target:
+            return
+        target = self.get("alias:" + target) or target
+        if cmd == "停止":
+            if target in self.jobs:
+                self.jobs[target]["task"].cancel()
+            else:
+                await send("当前无任务", "发送「状态」查看。")
+            return
+        e = target[0]
+        if target[1:].startswith("new"):
+            p = Path(self.get("dir:" + target))
+            sid = ""
+        elif target in rows:
+            p = rows[target][1]
+            sid = target[1:]
+        else:
+            return await send("会话已失效", "请重新选择会话。")
+        if p not in await aio.to_thread(projects) or p.resolve() != p:
+            return await send("项目不可用", "请重新选择。")
+        if cmd == "文件" or cmd.startswith("取件 "):
+            return await self.files(p, target, cmd)
+        if target in self.jobs or any(
+            j["cwd"] == p and (write or j["write"]) for j in self.jobs.values()
+        ):
+            return await send("项目忙", "请等当前任务结束或先停止。")
+        label = ENG[e] + " · " + context_name(p)
+        if not write and cmd.startswith("修改 "):
+            if len(cmd) > 900:
+                return await send(label, "写入申请最多 900 字，请精简后重试。")
+            code = secrets.token_hex(4)
+            self.pending = {k: v for k, v in self.pending.items() if v[0] > time.time()}
+            self.pending[code] = (time.time() + 180, target, cmd[3:])
+            return await send(
+                label,
+                "允许本轮修改项目文件，可能覆盖或删除内容。请确认桌面没有并发编辑。3 分钟内回复「批准 "
+                + code
+                + "」或点击按钮。\n"
+                + cmd[3:][:900],
+                [("拒绝", "拒绝 " + code), ("批准本轮", "批准 " + code)],
+            )
+        if target == current:
+            self.put("focus", target)
+        jid = secrets.token_hex(5)
+        await send(
+            label,
+            "已接收 · "
+            + (
+                "本轮允许写入"
+                if write
+                else "默认只读，桌面接续另行确认"
+                if e == "C" and sid
+                else "只读"
+            )
+            + " · "
+            + cmd[:80],
+            [("查看状态", "状态"), ("停止", "停止 " + jid)],
+            target,
+        )
+        self.start_job(target, e, sid, p, cmd, write, label, jid)
+
+    def start_job(self, target, e, sid, p, cmd, write, label, jid):
+        job = self.jobs[target] = dict(
+            id=jid, cwd=p, label=label, stage="思考中", start=time.time(), write=write
+        )
+
+        def reserve():
+            if any(
+                other is not job and other["cwd"] == p for other in self.jobs.values()
+            ):
+                raise EngineError("该项目还有其他任务，本轮未提交，请稍后重试。")
+            job["write"] = True
+
+        job["reserve"] = reserve
+        job["ask"] = lambda question: self.decisions.ask(job, question)
+        job["task"] = aio.create_task(self.work(target, e, sid, p, cmd, write, job))
+
+    async def work(self, key, e, sid, p, cmd, write, job):
+        async def notify():
+            while True:
+                await aio.sleep(90)
+                if job["stage"] == "等待选择":
+                    continue
+                if key not in self.jobs:
+                    return
+                await self.send(
+                    job["label"],
+                    f"{job['stage']} · 已运行 {int(time.time() - job['start'])} 秒",
+                    [
+                        (
+                            "停止等待" if job.get("desktop") else "停止",
+                            "停止 " + job["id"],
+                        )
+                    ],
+                    key,
+                )
+
+        ticker = aio.create_task(notify())
+        dest = key
+        try:
+            dest, body = await run(e, sid, p, cmd, write, job)
+            if self.get("focus") == key:
+                self.select(dest, p)
+            if key != dest:
+                self.put("alias:" + key, dest, 86400)
+            self.put("label:" + dest, job["label"], 86400)
+        except (TimeoutError, aio.CancelledError) as err:
+            if job.get("withdrawn"):
+                body = "本条消息已从桌面队列撤回。"
+            elif job.get("desktop"):
+                body = "已停止等待桌面回复。任务可能仍在原会话排队或执行，请在桌面查看或停止，勿重复提交。"
+            elif isinstance(err, TimeoutError):
+                body = "任务或选择已超时，已停止，未自动选择。"
+            else:
+                body = "已停止，已有改动不会回滚。"
+        except EngineError as err:
+            print("engine failure", safe(str(err)), flush=True)
+            body = str(err)
+        except Exception as err:
+            print("engine failure", type(err).__name__, flush=True)
+            body = "任务执行失败。请先检查会话记录，确认执行进度后再重试。"
+        finally:
+            ticker.cancel()
+            self.jobs.pop(key, None)
+        if job.get("updates"):
+            await aio.gather(*job["updates"], return_exceptions=True)
+        body = safe(body)
+        parts = rendering.pages(
+            body[:16000]
+            + ("\n\n… 余下内容请查看本机会话。" if len(body) > 16000 else "")
+        )
+        for idx, part in enumerate(parts, 1):
+            suffix = f" · {idx}/{len(parts)}" if len(parts) > 1 else ""
+            await self.send(job["label"] + suffix, part, target=dest, rich=True)
+
+    async def files(self, p, target, cmd):
+        if cmd == "文件":
+
+            def scan():
+                found = []
+                for root, dirs, names in os.walk(p):
+                    dirs[:] = [
+                        x
+                        for x in dirs
+                        if not x.startswith(".")
+                        and x not in ("node_modules", "Pods", "vendor")
+                    ]
+                    for name in names:
+                        f = Path(root) / name
+                        if name.startswith(".") or f.suffix.lower() not in (
+                            ".apk",
+                            ".dmg",
+                            ".pdf",
+                            ".png",
+                            ".jpg",
+                            ".ipa",
+                        ):
+                            continue
+                        if f.is_symlink() or not f.is_file():
+                            continue
+                        stat = f.stat()
+                        if 0 < stat.st_size < 100000000:
+                            found.append((stat.st_mtime_ns, str(f), stat.st_size))
+                return sorted(found, reverse=True)[:6]
+
+            buttons = []
+            lines = []
+            for i, (stamp, path, size) in enumerate(await aio.to_thread(scan), 1):
+                code = secrets.token_hex(8)
+                self.put("file:" + code, json.dumps([stamp, path, size, str(p)]), 180)
+                lines.append(
+                    f"{i} · {Path(path).relative_to(p)} ({size / 1048576:.2f} MB)"
+                )
+                buttons.append((f"发送 {i}", "取件 " + code))
+            return await self.send(
+                "最近文件 · " + context_name(p),
+                "点击即发送至本人私聊，3 分钟内有效。仅显示小于 100 MB 的最近 6 项。\n"
+                + "\n".join(lines),
+                buttons,
+                target,
+            )
+        key = "file:" + cmd[3:]
+        value = self.get(key)
+        self.put(key, "")
+        if not value:
+            return await self.send("文件已过期", "请重新发送「文件」。")
+        stamp, path, size, root = json.loads(value)
+        f = Path(path)
+        if str(p) != root or not f.resolve().is_relative_to(p) or f.resolve() != f:
+            return await self.send("项目已切换", "请重新发送「文件」。")
+        with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+            with f.open("rb") as src:
+                st = os.fstat(src.fileno())
+                if (st.st_mtime_ns, st.st_size) != (stamp, size) or st.st_nlink != 1:
+                    return await self.send("文件已变化", "请重新发送「文件」。")
+                with (Path(tmp) / f.name).open("wb") as dst:
+                    await aio.to_thread(shutil.copyfileobj, src, dst)
+            try:
+                await review.upload(self, Path(tmp) / f.name, target)
+            except (OSError, RuntimeError, TimeoutError, ValueError, KeyError):
+                await self.send("发送失败", "请检查应用文件上传权限或文件大小。")
+
+
+async def listen(bot, key):
+    while True:
+        p = await aio.create_subprocess_exec(
+            "lark-cli",
+            "event",
+            "consume",
+            key,
+            stdin=aio.subprocess.PIPE,
+            stdout=aio.subprocess.PIPE,
+            limit=8 * 1024 * 1024,
+        )
+        try:
+            async for line in p.stdout:
+                try:
+                    async with bot.lock:
+                        await bot.event(json.loads(line))
+                except Exception as err:
+                    print("event failure", type(err).__name__, flush=True)
+        finally:
+            if p.returncode is None:
+                p.terminate()
+            await p.wait()
+        await aio.sleep(10)
+
+
+async def main():
+    status = await cli("auth", "status", "--json")
+    if status["appId"] != (BASE / "app_id").read_text().strip():
+        raise RuntimeError("Unexpected Lark application")
+    bot = Pilot()
+    first = aio.create_task(listen(bot, "im.message.receive_v1"))
+    await aio.sleep(2)
+    await aio.gather(first, listen(bot, "card.action.trigger"))
+
+
+if __name__ == "__main__":
+    aio.run(main())
