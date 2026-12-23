@@ -469,10 +469,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             )
             el = data["body"]["elements"]
             rows = [i for i, e in enumerate(el) if e["tag"] == "column_set"]
-            self.assertEqual([len(el[i]["columns"]) for i in rows], [2, 2, 2, 2])
+            self.assertEqual([len(el[i]["columns"]) for i in rows], [2, 3, 2, 2])
             self.assertEqual(
                 [el[i - 1]["content"] for i in rows],
-                ["**Agent 切换**", "**项目与刷新**", "**截图**", "**任务与测试**"],
+                ["**Agent 切换**", "**会话与项目**", "**截图**", "**任务与测试**"],
             )
             for i in rows:
                 self.assertEqual(el[i + 1]["tag"], "hr")
@@ -553,7 +553,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     if el["tag"] == "column_set"
                 ]
                 self.assertEqual(
-                    [len(row) for row in rows_ui], [2, 1, 1, 1, 1, 1, 2, 2, 2]
+                    [len(row) for row in rows_ui], [2, 1, 1, 1, 1, 1, 3, 2, 2]
                 )
                 elements = data["body"]["elements"]
                 self.assertNotIn("最近会话", str(elements))
@@ -1138,3 +1138,36 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old", calls[-1].args)
         self.assertIn("已超时", json.loads(calls[-1].kwargs["body"])["content"])
         self.assertIn("已超时", self.bot.get("latest:chat"))
+
+    async def test_standalone_entry_points(self):
+        root = pilot.BASE / "project"
+        root.mkdir()
+        seen = set()
+        for agent in ("C", "A"):
+            for menu in ("工作台", "快捷指令"):
+                previous = agent + "existing"
+                self.bot.select(previous, root)
+                await self.bot.dispatch(menu)
+                action = dict(self.bot.send.await_args.args[2])["新建会话"]
+                self.assertEqual(action, pilot.shortcut("/new"))
+                await self.bot.dispatch(action)
+                key = self.bot.get("focus")
+                self.assertTrue(key.startswith(agent + "new"))
+                path = Path(self.bot.get("dir:" + key))
+                self.assertEqual(path.parent, pilot.BASE / "chats")
+                self.assertNotIn(path, seen)
+                self.assertEqual(list(path.iterdir()), [])
+                self.assertEqual(self.bot.get("dir:" + previous), str(root))
+                self.assertNotIn(path, pilot.projects(agent))
+                seen.add(path)
+
+    async def test_standalone_entry_without_agent(self):
+        await self.bot.dispatch("工作台")
+        await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["新建会话"])
+        self.assertFalse(self.bot.get("focus"))
+        choices = dict(self.bot.send.await_args.args[2])
+        self.assertEqual(set(choices), {"Codex", "Claude"})
+        await self.bot.dispatch(choices["Claude"])
+        key = self.bot.get("focus")
+        self.assertTrue(key.startswith("Anew"))
+        self.assertEqual(Path(self.bot.get("dir:" + key)).parent, pilot.BASE / "chats")

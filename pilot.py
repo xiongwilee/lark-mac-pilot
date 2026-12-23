@@ -26,6 +26,7 @@ ENG = {"C": "Codex", "A": "Claude"}
 PROGRESS_INTERVAL = 5
 HEARTBEAT_INTERVAL = 30
 HOME_BUTTON = ("回到工作台", "工作台")
+NEW_CHAT_BUTTON = ("新建会话", "新建会话")
 os.umask(0o077)
 
 
@@ -433,7 +434,12 @@ class Pilot:
             return await send(
                 "Mac Pilot · 快捷指令",
                 SHORTCUT_HELP,
-                [HOME_BUTTON, ("最近结果", "最近结果"), ("最近会话", "最近")],
+                [
+                    NEW_CHAT_BUTTON,
+                    HOME_BUTTON,
+                    ("最近结果", "最近结果"),
+                    ("最近会话", "最近"),
+                ],
                 rich=True,
             )
         if cmd == "最近结果":
@@ -611,8 +617,8 @@ class Pilot:
                     + recent,
                 ),
                 (
-                    "项目与刷新",
-                    [("查看项目列表", "项目"), ("刷新", "状态")],
+                    "会话与项目",
+                    [NEW_CHAT_BUTTON, ("查看项目列表", "项目"), ("刷新", "状态")],
                 ),
                 ("截图", [("全屏截图", "全屏截图"), ("选择窗口截图", "选择画面")]),
                 (
@@ -625,7 +631,7 @@ class Pilot:
                 "\n".join(info),
                 [button for _, buttons in sections for button in buttons],
                 groups=[(heading, len(buttons)) for heading, buttons in sections],
-                footer="默认只读。发送「修改 任务内容」申请写入。/help 快捷指令 · /last 最近结果",
+                footer="新建会话不绑定项目。默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
                 and (
