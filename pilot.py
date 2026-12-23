@@ -333,6 +333,8 @@ class Pilot:
         if buttons:
             variants.append(card(title, body, codes))
         variants.append({"text": title + "\n" + body})
+        # A transport timeout can occur after Lark has accepted a message.
+        delivery_id = secrets.token_hex(12)
         for payload in variants:
             interactive = "text" not in payload
             try:
@@ -348,7 +350,7 @@ class Pilot:
                     "--content",
                     "-",
                     "--idempotency-key",
-                    secrets.token_hex(12),
+                    delivery_id,
                     body=json.dumps(payload, ensure_ascii=False).encode(),
                 )
                 mid = result["data"]["message_id"]
@@ -1017,7 +1019,7 @@ class Pilot:
             target=dest,
             rich=True,
             update=mid,
-            edit_only=bool(index or mid in self.results),
+            edit_only=bool(mid),
         )
         if message and len(parts) > 1:
             now = time.monotonic()
@@ -1083,6 +1085,7 @@ class Pilot:
                 updated = time.monotonic()
 
         ticker = aio.create_task(notify())
+        outcome = "执行失败"
         dest = key
         try:
             if job.get("resume"):
@@ -1100,14 +1103,19 @@ class Pilot:
             if key != dest:
                 self.put("alias:" + key, dest, 86400)
             self.put("label:" + dest, job["label"], 86400)
+            outcome = "已完成"
         except (TimeoutError, aio.CancelledError) as err:
             if job.get("withdrawn"):
+                outcome = "已撤回"
                 body = "本条消息已从桌面队列撤回。"
             elif job.get("desktop"):
+                outcome = "已停止等待"
                 body = "已停止等待桌面回复。任务可能仍在原会话排队或执行，请在桌面查看或停止，勿重复提交。"
             elif isinstance(err, TimeoutError):
+                outcome = "已超时"
                 body = "任务或选择已超时，已停止，未自动选择。"
             else:
+                outcome = "已停止"
                 body = "已停止，已有改动不会回滚。"
         except EngineError as err:
             print("engine failure", safe(str(err)), flush=True)
@@ -1119,7 +1127,7 @@ class Pilot:
             done.set()
             self.db.execute("delete from routes where id=?", ("progress:" + key,))
             self.jobs.pop(key, None)
-            # Serialize the last in-flight patch before replacing it with the result.
+            # Drain any in-flight update before closing the progress card.
             await aio.gather(ticker, return_exceptions=True)
         if job.get("updates"):
             await aio.gather(*job["updates"], return_exceptions=True)
@@ -1133,7 +1141,24 @@ class Pilot:
             json.dumps([job["label"], parts, dest], ensure_ascii=False),
             86400,
         )
-        await self.show_result(job.get("mid", ""), job["label"], parts, dest)
+        mid = job.get("mid", "")
+        if mid:
+            elapsed = max(0, int(time.time() - job["start"]))
+            await self.send(
+                job["label"],
+                f"{outcome} · 用时 {elapsed} 秒",
+                [HOME_BUTTON],
+                target=dest,
+                update=mid,
+                edit_only=True,
+            )
+        try:
+            # The first page gets a new message ID. Navigation edits only that message.
+            await self.show_result("", job["label"] + " · " + outcome, parts, dest)
+        except (RuntimeError, ValueError, OSError, TimeoutError, KeyError):
+            if not mid:
+                raise
+            await self.show_result(mid, job["label"] + " · " + outcome, parts, dest)
 
     async def files(self, p, target, cmd):
         if cmd == "文件":

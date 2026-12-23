@@ -814,14 +814,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buttons["查看项目列表"], "项目")
         self.assertEqual(buttons["选择窗口截图"], "选择画面")
 
-    async def test_progress_and_final_edit_same_message(self):
+    async def test_progress_edits_then_one_final_message(self):
         import asyncio
         import json
 
         patched = asyncio.Event()
         edits = []
+        sent = []
 
         async def api(*args, body):
+            if args[1] == "+messages-send":
+                self.assertEqual(len(edits), 2)
+                sent.append(json.loads(body))
+                return {"data": {"message_id": "result"}}
             self.assertEqual(args[:3], ("im", "messages", "patch"))
             self.assertEqual(args[args.index("--message-id") + 1], "mid")
             edits.append(json.loads(json.loads(body)["content"]))
@@ -853,7 +858,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("second", text)
         self.assertNotIn("password", text)
         self.assertEqual(text.count("已隐藏"), 1)
-        self.assertEqual(edits[1]["body"]["elements"][0]["content"], "final")
+        self.assertIn("已完成", edits[1]["body"]["elements"][0]["text"]["content"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["body"]["elements"][0]["content"], "final")
+        self.assertEqual(self.bot.get("result"), "Cdone")
         self.assertEqual(self.bot.get("mid"), "Cdone")
         self.assertFalse(
             self.bot.db.execute(
@@ -873,7 +881,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_inline_results(self):
         self.bot.send.return_value = "m"
-        await self.bot.show_result("m", "Claude", ["one", "two"], "A1")
+        await self.bot.show_result("", "Claude", ["one", "two"], "A1")
+        self.assertFalse(self.bot.send.await_args.kwargs["update"])
         await self.bot.dispatch("结果页 1", origin="m")
         args, kw = self.bot.send.await_args
         self.assertEqual(args[1], "two")
@@ -971,7 +980,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await self.bot.jobs["C1"]["task"]
             run.assert_not_called()
         self.assertEqual(self.bot.send.await_args.args[1], "complete")
-        self.assertEqual(self.bot.send.await_args.kwargs["update"], "m")
+        self.assertEqual(self.bot.send.await_args.kwargs["update"], "")
         self.assertFalse(self.bot.get("progress:C1"))
 
     async def test_result_home_survives_route_expiry(self):
@@ -1033,7 +1042,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(title, self.bot.send.await_args.args[0])
         self.assertTrue(self.bot.get("focus").startswith("Anew"))
 
-    async def test_question_progress_and_result_share_card(self):
+    async def test_question_and_progress_share_card_before_final(self):
         import asyncio
 
         async def run(*args):
@@ -1059,8 +1068,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, 2)
             self.assertFalse(self.bot.get("question:m"))
             self.assertTrue(
-                all(c.kwargs["update"] == "m" for c in self.bot.send.await_args_list)
+                all(
+                    c.kwargs["update"] == "m"
+                    for c in self.bot.send.await_args_list[:-1]
+                )
             )
+            self.assertEqual(self.bot.send.await_args.kwargs["update"], "")
             self.assertEqual(self.bot.send.await_args.args[1], "final answer")
             self.bot.select("Anew", pilot.TEST)
             await self.bot.event({**self.event, "content": "／LAST"})
@@ -1081,3 +1094,47 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await self.bot.event({**self.event, "reply_to": "q", "content": "/stop"})
         self.assertEqual(await asyncio.wait_for(task, 1), ["/stop"])
+
+    async def test_progress_patch_failure_does_not_block_result(self):
+        self.bot.send = pilot.Pilot.send.__get__(self.bot)
+        with (
+            patch.object(
+                pilot,
+                "cli",
+                side_effect=[RuntimeError(), {"data": {"message_id": "new"}}],
+            ) as api,
+            patch.object(pilot, "run", return_value=("C1", "answer")),
+        ):
+            self.bot.start_job(
+                "C1", "C", "1", pilot.TEST, "prompt", False, "Codex", "job", "old"
+            )
+            await self.bot.jobs["C1"]["task"]
+        self.assertEqual(
+            [c.args[1] for c in api.await_args_list], ["messages", "+messages-send"]
+        )
+        self.assertEqual(self.bot.get("new"), "C1")
+
+    async def test_failed_delivery_falls_back_to_progress_card(self):
+        import json
+
+        self.bot.send = pilot.Pilot.send.__get__(self.bot)
+        with (
+            patch.object(
+                pilot,
+                "cli",
+                side_effect=[{}, TimeoutError(), RuntimeError(), RuntimeError(), {}],
+            ) as api,
+            patch.object(pilot, "run", side_effect=TimeoutError()),
+        ):
+            self.bot.start_job(
+                "C1", "C", "1", pilot.TEST, "prompt", False, "Codex", "job", "old"
+            )
+            await self.bot.jobs["C1"]["task"]
+        calls = api.await_args_list
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(
+            len({c.args[c.args.index("--idempotency-key") + 1] for c in calls[1:-1]}), 1
+        )
+        self.assertIn("old", calls[-1].args)
+        self.assertIn("已超时", json.loads(calls[-1].kwargs["body"])["content"])
+        self.assertIn("已超时", self.bot.get("latest:chat"))
