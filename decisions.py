@@ -65,11 +65,14 @@ class Decisions:
             x["job"]["label"] + " · 等你选择",
             body,
             buttons,
-            update="" if new else x.get("mid", ""),
+            update="" if new else x.get("mid", x["job"].get("mid", "")),
+            target=x["job"].get("target", ""),
             rich=True,
         )
         if mid:
             x["mid"] = mid
+            if x["job"].get("mid"):
+                x["job"]["mid"] = mid
             self.bot.put("question:" + mid, x["key"], 86400)
 
     async def ask(self, job, q):
@@ -118,7 +121,15 @@ class Decisions:
                             rich=True,
                         )
 
-                job.setdefault("updates", []).append(aio.create_task(close()))
+                if job.get("mid") == x["mid"]:
+                    self.bot.put("question:" + x["mid"], "")
+                    if done:
+                        with suppress(Exception):
+                            await self.bot.progress_card(
+                                job, ["已选择 · " + values[:320]]
+                            )
+                else:
+                    job.setdefault("updates", []).append(aio.create_task(close()))
 
     async def route(self, cmd, reply, origin):
         send = self.bot.send

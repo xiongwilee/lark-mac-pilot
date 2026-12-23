@@ -25,7 +25,52 @@ TEST = BASE / "test"
 ENG = {"C": "Codex", "A": "Claude"}
 PROGRESS_INTERVAL = 5
 HEARTBEAT_INTERVAL = 30
+HOME_BUTTON = ("回到工作台", "工作台")
 os.umask(0o077)
+
+
+SHORTCUTS = {
+    "/": "工作台",
+    "/home": "工作台",
+    "/help": "快捷指令",
+    "/?": "快捷指令",
+    "/last": "最近结果",
+    "/recent": "最近会话",
+    "/projects": "项目",
+    "/new": "新建会话",
+    "/codex": "切换到 Codex",
+    "/claude": "切换到 Claude",
+    "/windows": "选择窗口截图",
+    "/screen": "全屏截图",
+    "/pending": "等待我回答",
+    "/status": "状态",
+    "/stop": "停止",
+    "/exit": "退出",
+}
+SHORTCUT_HELP = """**导航**
+`/` 工作台　`/last` 最近完成的结果
+`/recent` 最近会话　`/projects` 项目列表
+`/search 关键词` 搜索会话　`/new` 新建无项目会话
+
+**切换 Agent**
+`/codex` 切换到 Codex　`/claude` 切换到 Claude
+
+**任务和截图**
+`/pending` 等待选择　`/status` 任务状态
+`/windows` 选择窗口　`/screen` 截取主屏幕
+`/stop` 停止当前任务或等待　`/exit` 退出会话
+
+发送 `/help` 重新查看。"""
+
+
+def shortcut(text):
+    if not text.startswith(("/", "／")):
+        return text
+    cmd = "/" + text[1:].casefold()
+    if cmd.split(maxsplit=1)[0] == "/search":
+        parts = text.split(maxsplit=1)
+        return "搜索 " + parts[1] if len(parts) == 2 else "快捷指令"
+    return SHORTCUTS.get(cmd, text)
 
 
 def safe(text):
@@ -241,7 +286,8 @@ class Pilot:
             return None
         body = safe(body)[:3500] or "暂无内容"
         codes = [
-            (label, secrets.token_hex(12) if cmd else "") for label, cmd in buttons
+            (label, "home" if cmd == "工作台" else secrets.token_hex(12) if cmd else "")
+            for label, cmd in buttons
         ]
 
         def build():
@@ -272,7 +318,7 @@ class Pilot:
                     (len(update) + 1, update + ":"),
                 )
                 for (_, code), (_, cmd) in zip(codes, buttons):
-                    if code:
+                    if code and code != "home":
                         self.put(update + ":" + code, cmd)
                 if target:
                     self.put(update, target, 86400)
@@ -312,7 +358,7 @@ class Pilot:
                 if target:
                     self.put(mid, target, 86400)
                 for (_, code), (_, cmd) in zip(codes, buttons):
-                    if code:
+                    if code and code != "home":
                         self.put(mid + ":" + code, cmd, 1800)
                 print("sent", title.split(" · ")[0], interactive, flush=True)
                 return mid
@@ -334,7 +380,10 @@ class Pilot:
         if iscard:
             val = d["action_value"]
             token = (json.loads(val) if isinstance(val, str) else val).get("pilot", "")
-            cmd = self.get(d["message_id"] + ":" + token)
+            # Home is navigation only, after owner/chat/freshness checks. No expiring route.
+            cmd = (
+                "工作台" if token == "home" else self.get(d["message_id"] + ":" + token)
+            )
             if not cmd:
                 return
             uid = d["event_id"]
@@ -355,6 +404,8 @@ class Pilot:
         print("received", "card" if iscard else "text", flush=True)
         origin = d["message_id"] if iscard else ""
         reply = d.get("reply_to", "")
+        if not origin and not reply:
+            cmd = shortcut(cmd)
         if await self.decisions.route(cmd, reply, origin):
             return
         await self.dispatch(cmd, reply, origin)
@@ -376,6 +427,23 @@ class Pilot:
         send = self.send
         current = self.get("focus")
         target = self.get(reply) if reply else current
+        if cmd == "快捷指令":
+            return await send(
+                "Mac Pilot · 快捷指令",
+                SHORTCUT_HELP,
+                [HOME_BUTTON, ("最近结果", "最近结果"), ("最近会话", "最近")],
+                rich=True,
+            )
+        if cmd == "最近结果":
+            cached = self.get("latest:" + self.chat)
+            if not cached:
+                return await send(
+                    "最近结果",
+                    "过去 24 小时没有缓存的任务结果。",
+                    [("最近会话", "最近"), HOME_BUTTON],
+                )
+            title, parts, dest = json.loads(cached)
+            return await self.show_result("", title, parts, dest)
         if origin and cmd.startswith("结果页 "):
             result = self.results.get(origin)
             if result and result[0] > time.monotonic():
@@ -385,6 +453,7 @@ class Pilot:
                 await send(
                     "结果页已过期",
                     "请从会话历史查看完整回复。",
+                    [HOME_BUTTON],
                     update=origin,
                     rich=True,
                     edit_only=True,
@@ -482,10 +551,12 @@ class Pilot:
                 key = e + "new" + secrets.token_hex(8)
             self.select(key, p)
             current = key
-            origin = origin or self.get("board")
             cmd = "状态"
         if cmd in (
             "工作台",
+            "回到工作台",
+            "返回工作台",
+            "/",
             "打开工作台",
             "打开工作台。",
             "打开 Mac Pilot 工作台",
@@ -552,7 +623,7 @@ class Pilot:
                 "\n".join(info),
                 [button for _, buttons in sections for button in buttons],
                 groups=[(heading, len(buttons)) for heading, buttons in sections],
-                footer="默认只读。发送「修改 任务内容」申请写入，发送「退出」结束会话。",
+                footer="默认只读。发送「修改 任务内容」申请写入。/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
                 and (
@@ -842,7 +913,7 @@ class Pilot:
             )
             + " · "
             + cmd[:80],
-            [("查看状态", "状态"), ("停止", "停止 " + jid)],
+            [HOME_BUTTON, ("停止", "停止 " + jid)],
             target,
         )
         self.start_job(target, e, sid, p, cmd, write, label, jid, mid)
@@ -907,7 +978,7 @@ class Pilot:
                 data = dict(
                     client_id=client_id,
                     offset=offset,
-                    mid=mid,
+                    mid=job["mid"],
                     id=jid,
                     start=job["start"],
                     cwd=str(p),
@@ -918,9 +989,16 @@ class Pilot:
                     max(1, job["start"] + 1800 - time.time()),
                 )
 
+        job["target"] = target
         job["remember"] = remember
         job["reserve"] = reserve
-        job["ask"] = lambda question: self.decisions.ask(job, question)
+
+        async def ask(question):
+            async with job["card_lock"]:
+                return await self.decisions.ask(job, question)
+
+        job["card_lock"] = aio.Lock()
+        job["ask"] = ask
         job["task"] = aio.create_task(self.work(target, e, sid, p, cmd, write, job))
 
     async def show_result(self, mid, title, parts, dest, index=0):
@@ -930,6 +1008,7 @@ class Pilot:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
+        buttons.append(HOME_BUTTON)
         suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
         message = await self.send(
             title + suffix,
@@ -960,7 +1039,7 @@ class Pilot:
         return await self.send(
             job["label"],
             body,
-            [("查看状态", "状态"), (stop, "停止 " + job["id"])],
+            [HOME_BUTTON, (stop, "停止 " + job["id"])],
             update=job["mid"],
             edit_only=True,
         )
@@ -996,8 +1075,11 @@ class Pilot:
                     continue
                 if job["stage"] == "等待选择":
                     continue
-                if await self.progress_card(job, state[1]):
-                    previous = state
+                async with job["card_lock"]:
+                    if done.is_set():
+                        break
+                    if await self.progress_card(job, state[1]):
+                        previous = state
                 updated = time.monotonic()
 
         ticker = aio.create_task(notify())
@@ -1046,7 +1128,12 @@ class Pilot:
             body[:16000]
             + ("\n\n… 余下内容请查看本机会话。" if len(body) > 16000 else "")
         )
-        await self.show_result(mid, job["label"], parts, dest)
+        self.put(
+            "latest:" + self.chat,
+            json.dumps([job["label"], parts, dest], ensure_ascii=False),
+            86400,
+        )
+        await self.show_result(job.get("mid", ""), job["label"], parts, dest)
 
     async def files(self, p, target, cmd):
         if cmd == "文件":

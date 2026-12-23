@@ -877,7 +877,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.dispatch("结果页 1", origin="m")
         args, kw = self.bot.send.await_args
         self.assertEqual(args[1], "two")
-        self.assertEqual(args[2], [("上一页", "结果页 0")])
+        self.assertEqual(args[2], [("上一页", "结果页 0"), pilot.HOME_BUTTON])
         self.assertEqual(kw["update"], "m")
         self.assertTrue(kw["edit_only"])
 
@@ -973,3 +973,111 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send.await_args.args[1], "complete")
         self.assertEqual(self.bot.send.await_args.kwargs["update"], "m")
         self.assertFalse(self.bot.get("progress:C1"))
+
+    async def test_result_home_survives_route_expiry(self):
+        import json
+
+        self.bot.send = pilot.Pilot.send.__get__(self.bot)
+        with patch.object(pilot, "cli", return_value={}) as api:
+            await self.bot.show_result("m", "Codex", ["done"], "C1")
+            card = json.loads(json.loads(api.await_args.kwargs["body"])["content"])
+            button = card["body"]["elements"][-1]["columns"][0]["elements"][0]
+            self.assertEqual(button["elements"][0]["text"]["content"], "回到工作台")
+            value = button["behaviors"][0]["value"]
+        self.bot.send = AsyncMock()
+        self.bot.select("C1", pilot.TEST)
+        self.assertFalse(self.bot.get("m:" + value["pilot"]))
+        event = dict(
+            type="card.action.trigger",
+            chat_id="chat",
+            operator_id="owner",
+            timestamp=int(time.time() * 1000),
+            message_id="m",
+            event_id="return",
+            action_value=value,
+        )
+        await self.bot.event({**event, "operator_id": "other"})
+        await self.bot.event({**event, "chat_id": "other"})
+        self.bot.send.assert_not_called()
+        await self.bot.event(event)
+        await self.bot.event(event)
+        self.bot.send.assert_awaited_once()
+        self.assertIn("Mac Pilot", self.bot.send.await_args.args[0])
+        self.assertFalse(self.bot.send.await_args.kwargs["update"])
+        self.assertEqual(self.bot.get("focus"), "C1")
+        await self.bot.event({**self.event, "content": "/"})
+        self.assertIn("Mac Pilot", self.bot.send.await_args.args[0])
+        self.assertEqual(self.bot.send.await_count, 2)
+
+    async def test_shortcuts(self):
+        for text, expected in [
+            ("／HELP", "快捷指令"),
+            ("/?", "快捷指令"),
+            ("/search Foo Bar", "搜索 Foo Bar"),
+            ("/pending", "等待我回答"),
+            ("/Users/example", "/Users/example"),
+            ("/screen later", "/screen later"),
+        ]:
+            self.assertEqual(pilot.shortcut(text), expected)
+        for i, (cmd, title) in enumerate(
+            [
+                ("/help", "快捷指令"),
+                ("/pending", "等待我回答"),
+                ("/last", "最近结果"),
+                ("/claude", "Mac Pilot"),
+                ("/recent", "最近会话"),
+                ("/projects", "选择项目"),
+            ]
+        ):
+            await self.bot.event({**self.event, "message_id": str(i), "content": cmd})
+            self.assertIn(title, self.bot.send.await_args.args[0])
+        self.assertTrue(self.bot.get("focus").startswith("Anew"))
+
+    async def test_question_progress_and_result_share_card(self):
+        import asyncio
+
+        async def run(*args):
+            job = args[-1]
+            job["progress"]("progress")
+            await job["ask"](dict(question="Pick", options=[dict(label="yes")]))
+            return "Cdone", "final answer"
+
+        self.bot.send.side_effect = lambda *args, **kw: kw.get("update") or "fresh"
+        with (
+            patch.object(pilot, "run", side_effect=run) as engine,
+            patch.object(pilot, "PROGRESS_INTERVAL", 0),
+        ):
+            self.bot.start_job(
+                "Cnew", "C", "", pilot.TEST, "test", False, "Codex", "job", "m"
+            )
+            task = self.bot.jobs["Cnew"]["task"]
+            await asyncio.sleep(1.1)
+            self.assertEqual(self.bot.send.await_count, 1)
+            self.assertIn("等你选择", self.bot.send.await_args.args[0])
+            code = self.bot.get("question:m")
+            await self.bot.decisions.route("决策 " + code + " 1", "", "m")
+            await asyncio.wait_for(task, 2)
+            self.assertFalse(self.bot.get("question:m"))
+            self.assertTrue(
+                all(c.kwargs["update"] == "m" for c in self.bot.send.await_args_list)
+            )
+            self.assertEqual(self.bot.send.await_args.args[1], "final answer")
+            self.bot.select("Anew", pilot.TEST)
+            await self.bot.event({**self.event, "content": "／LAST"})
+            self.assertEqual(self.bot.send.await_args.args[1], "final answer")
+            self.assertEqual(self.bot.send.await_args.kwargs["target"], "Cdone")
+            self.assertEqual(self.bot.send.await_args.kwargs["update"], "")
+            self.assertEqual(self.bot.get("focus"), "Anew")
+            engine.assert_awaited_once()
+
+    async def test_shortcut_as_answer(self):
+        import asyncio
+
+        self.bot.send.return_value = "q"
+        job = dict(start=time.time(), stage="run", label="C", id="job")
+        task = asyncio.create_task(
+            self.bot.decisions.ask(job, dict(question="command?"))
+        )
+        await asyncio.sleep(0)
+        await self.bot.event({**self.event, "reply_to": "q", "content": "/stop"})
+        self.assertEqual(await asyncio.wait_for(task, 1), ["/stop"])
