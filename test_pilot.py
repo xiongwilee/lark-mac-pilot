@@ -222,6 +222,72 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.decisions.route("决策 " + key + " 1", "", "new")
         self.assertEqual(await asyncio.wait_for(task, 1), ["X"])
 
+    async def test_desktop_handoff_target_and_busy(self):
+        sid = "12345678-1234-1234-1234-123456789012"
+        key = "A" + sid
+        file = pilot.TEST / (sid + ".jsonl")
+        file.touch()
+        rows = {key: (100, pilot.TEST, "title", file)}
+        self.bot.select("Cnew", pilot.TEST)
+        await self.bot.show_result("", "Claude", ["done"], key)
+        cmd = dict(self.bot.send.await_args.args[2])["在 Claude 桌面端继续"]
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(
+                pilot, "open_claude_desktop", new_callable=AsyncMock
+            ) as handoff,
+        ):
+            await self.bot.dispatch(cmd)
+            self.bot.jobs[key] = {"cwd": pilot.TEST}
+            await self.bot.dispatch(cmd, origin="card")
+            self.bot.jobs.clear()
+            handoff.assert_not_awaited()
+            await self.bot.dispatch(cmd, origin="card")
+            handoff.assert_awaited_once_with(sid, pilot.TEST)
+            self.assertEqual(self.bot.get("focus"), "Cnew")
+            file.unlink()
+            await self.bot.dispatch(cmd, origin="card")
+            self.assertEqual(handoff.await_count, 1)
+        self.assertFalse(pilot.desktop_buttons("C" + sid))
+        self.assertFalse(pilot.desktop_buttons("Anew"))
+
+    async def test_desktop_handoff_live_owner(self):
+        import json
+        import os
+
+        import engines
+
+        sid = "12345678-1234-1234-1234-123456789012"
+        sessions = pilot.BASE / ".claude/sessions"
+        sessions.mkdir(parents=True)
+        file = sessions / f"{os.getpid()}.json"
+        file.write_text(
+            json.dumps(dict(sessionId=sid, entrypoint="claude-desktop", status="idle"))
+        )
+        with (
+            patch.object(Path, "home", return_value=pilot.BASE),
+            patch.object(engines.aio, "create_subprocess_exec") as spawn,
+        ):
+            self.assertIn("已在", await engines.open_claude_desktop(sid, pilot.TEST))
+            with self.assertRaisesRegex(engines.EngineError, "未发送"):
+                await engines.turn("A", sid, pilot.TEST, "hello", False, {})
+            spawn.assert_not_called()
+            file.unlink()
+            self.assertEqual(engines.claude_owner(sid), "")
+
+    async def test_claude_changed_id_stops(self):
+        import engines
+
+        async def receive(proc):
+            yield dict(type="system", subtype="init", session_id="other")
+
+        with (
+            patch.object(engines, "receive", receive),
+            patch.object(engines, "put", new_callable=AsyncMock),
+        ):
+            with self.assertRaisesRegex(engines.EngineError, "其他会话"):
+                await engines.claude(None, "original", pilot.TEST, "hello", False, {})
+
     async def test_prose_fallback(self):
         import engines
 

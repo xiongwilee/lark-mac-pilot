@@ -16,7 +16,13 @@ import rendering
 import review
 import sidebar
 from decisions import Decisions
-from engines import EngineError, desktop_result, run
+from engines import (
+    EngineError,
+    check_claude_available,
+    desktop_result,
+    open_claude_desktop,
+    run,
+)
 from history import HOME, messages, sessions
 
 BASE = HOME / ".mac-pilot"
@@ -103,6 +109,12 @@ def standalone(path):
 
 def context_name(path):
     return "无项目" if standalone(path) else path.name
+
+
+def desktop_buttons(key):
+    if re.fullmatch(r"A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", key):
+        return [("在 Claude 桌面端继续", "交接桌面 " + key)]
+    return []
 
 
 def new_button(agent, path):
@@ -791,6 +803,26 @@ class Pilot:
                 [new_button(e, p)],
                 target=target,
             )
+        if cmd.startswith("交接桌面 "):
+            key = cmd.removeprefix("交接桌面 ")
+            if not origin or key not in rows or not desktop_buttons(key):
+                return await send(
+                    "无法交接", "请从 Claude 原会话卡片点击桌面接续按钮。"
+                )
+            _, path, _, file = rows[key]
+            if key in self.jobs or any(j["cwd"] == path for j in self.jobs.values()):
+                return await send("项目忙", "请等待当前任务结束后再交接。")
+            if not file.is_file() or file.stem != key[1:]:
+                return await send("无法交接", "原会话已失效。")
+            try:
+                body = await open_claude_desktop(key[1:], path)
+            except EngineError as exc:
+                body = str(exc)
+            except (TimeoutError, OSError):
+                body = "未确认交接成功，请检查 Mac 上的 Claude。"
+            return await send(
+                "Claude · " + context_name(path), body, [HOME_BUTTON], target=key
+            )
         if cmd.startswith(("查看 ", "继续 ", "进入会话 ")):
             parts = cmd.split()
             k = parts[1]
@@ -807,7 +839,7 @@ class Pilot:
                 return await send(
                     label,
                     "已切换，直接发消息即可继续。\n" + title,
-                    [new_button(k[0], p)],
+                    [new_button(k[0], p), *desktop_buttons(k)],
                     target=k,
                 )
             offset = min(5000, max(0, int(parts[2]))) if len(parts) > 2 else 0
@@ -835,6 +867,7 @@ class Pilot:
             if offset:
                 buttons.append(("更新消息", f"查看 {k} {max(0, offset - 4)} {back}"))
             buttons.append(new_button(k[0], p))
+            buttons.extend(desktop_buttons(k))
             preview = "\n\n---\n\n".join(
                 "**"
                 + w
@@ -899,6 +932,13 @@ class Pilot:
         ):
             return await send("项目忙", "请等当前任务结束或先停止。")
         label = ENG[e] + " · " + context_name(p)
+        if e == "A" and sid:
+            try:
+                check_claude_available(sid)
+            except EngineError as exc:
+                return await send(
+                    label + " · 未提交", str(exc), [HOME_BUTTON], target=target
+                )
         if not write and cmd.startswith("修改 "):
             if len(cmd) > 900:
                 return await send(label, "写入申请最多 900 字，请精简后重试。")
@@ -1023,6 +1063,7 @@ class Pilot:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
+        buttons.extend(desktop_buttons(dest))
         buttons.append(HOME_BUTTON)
         suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
         message = await self.send(

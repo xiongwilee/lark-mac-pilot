@@ -101,6 +101,13 @@ async def claude(proc, sid, cwd, prompt, write, job):
     )
     async for d in receive(proc):
         typ = d.get("type")
+        if (
+            sid
+            and d.get("session_id")
+            and d["session_id"] != sid
+            and not d.get("parent_tool_use_id")
+        ):
+            raise EngineError("Claude 返回了其他会话 ID，已停止，未切换会话。")
         if typ == "control_request":
             req = d["request"]
             data = req.get("input", {})
@@ -395,12 +402,89 @@ async def codex(proc, sid, cwd, prompt, write, job):
             return sid, text or "已完成。"
 
 
-async def turn(e, sid, cwd, prompt, write, job):
-    env = {
+def claude_owner(sid):
+    """Read only live local process registrations, never sockets or keys."""
+    if not sid:
+        return ""
+    for file in (Path.home() / ".claude/sessions").glob("[0-9]*.json"):
+        if not file.stem.isdecimal() or file.is_symlink():
+            continue
+        try:
+            item = json.loads(file.read_text())
+            if item.get("sessionId") != sid:
+                continue
+            os.kill(int(file.stem), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (ValueError, AttributeError, OSError) as exc:
+            raise EngineError("无法确认 Claude 会话状态，请稍后再试。") from exc
+        return "桌面端" if item.get("entrypoint") == "claude-desktop" else "其他进程"
+    return ""
+
+
+async def open_claude_desktop(sid, cwd):
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sid):
+        raise EngineError("Claude 会话 ID 无效。")
+    owner = claude_owner(sid)
+    if owner == "桌面端":
+        return "原会话已在 Claude 桌面端打开。"
+    if owner:
+        raise EngineError("原会话仍在使用中，请等任务结束后再交接。")
+    # The official desktop command requires a terminal. No prompt or shell input.
+    master, slave = os.openpty()
+    try:
+        proc = await aio.create_subprocess_exec(
+            "claude",
+            "--desktop",
+            "--resume",
+            sid,
+            cwd=cwd,
+            env=engine_env(),
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+        )
+        try:
+            await aio.wait_for(proc.wait(), 8)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
+    for _ in range(24):
+        if claude_owner(sid) == "桌面端":
+            return "已在 Claude 桌面端打开原会话。两端共用历史，请勿删除会话。"
+        if proc.returncode:
+            break
+        await aio.sleep(0.25)
+    raise EngineError(
+        "未确认桌面接管，请检查 Mac 上的 Claude。在 Code 页可用 /resume 选择原会话。"
+    )
+
+
+def check_claude_available(sid):
+    owner = claude_owner(sid)
+    if owner:
+        raise EngineError(
+            f"Claude {owner}仍占用原会话，本条未发送。请先关闭该会话标签或退出对应进程（不要删除会话），再从 Lark 重发。"
+        )
+
+
+def engine_env():
+    return {
         k: os.environ[k]
         for k in ("HOME", "PATH", "USER", "TMPDIR", "LANG", "LOGNAME")
         if k in os.environ
     }
+
+
+async def turn(e, sid, cwd, prompt, write, job):
+    if e == "A" and sid:
+        check_claude_available(sid)
+    env = engine_env()
     proc = await aio.create_subprocess_exec(
         *command(e, sid, write),
         cwd=cwd,
