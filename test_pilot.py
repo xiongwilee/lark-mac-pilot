@@ -66,6 +66,72 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.event(event)
         self.bot.send.assert_awaited_once()
 
+    async def test_notifications_keep_focus_until_click_then_request_write(self):
+        for k in ("C1", "A1"):
+            self.bot.select("Cprevious", pilot.TEST)
+            self.bot.put("latest:chat", "previous")
+            self.bot.set_alerts(True)
+            self.bot.send.reset_mock()
+            with (
+                patch.object(
+                    pilot, "catalog", return_value={k: (1, pilot.TEST, "Title", None)}
+                ),
+                patch.object(pilot, "desktop_history", return_value=(None, "项目可写")),
+                patch.object(pilot, "check_claude_available"),
+                patch.object(pilot, "messages", return_value=[]),
+                patch.object(
+                    pilot, "run", new_callable=AsyncMock, return_value=(k, "done")
+                ) as run,
+            ):
+                await self.bot.desktop_notice(k, "event", "已完成", ())
+                await self.bot.desktop_notice(k, "event", "已完成", ())
+                self.bot.send.assert_awaited_once()
+                self.assertNotIn("target", self.bot.send.await_args.kwargs)
+                self.assertEqual(self.bot.get("focus"), "Cprevious")
+                self.assertEqual(self.bot.get("latest:chat"), "previous")
+                cmd = self.bot.send.await_args.args[2][0][1]
+                await self.bot.dispatch(cmd, origin="notification")
+                self.assertEqual(self.bot.get("focus"), k)
+                await self.bot.dispatch("更新文档")
+                run.assert_not_called()
+                await self.bot.dispatch("批准 " + next(iter(self.bot.pending)))
+                await self.bot.jobs[k]["task"]
+                self.assertEqual(
+                    run.await_args.args[:5], (k[0], "1", pilot.TEST, "更新文档", True)
+                )
+                self.assertEqual(self.bot.get("writable"), k)
+                self.bot.select("Cprevious", pilot.TEST)
+                self.assertFalse(self.bot.get("writable"))
+
+    async def test_notice_does_not_take_over_busy_or_readonly(self):
+        self.bot.select("Cprevious", pilot.TEST)
+        with (
+            patch.object(
+                pilot,
+                "catalog",
+                return_value={k: (1, pilot.TEST, "Title", None) for k in ("A1", "C1")},
+            ),
+            patch.object(pilot, "desktop_history", return_value=(None, "只读")),
+            patch.object(
+                pilot, "check_claude_available", side_effect=pilot.EngineError("busy")
+            ),
+        ):
+            for k in ("A1", "C1"):
+                await self.bot.dispatch("通知进入 " + k, origin="m")
+                self.assertEqual(self.bot.get("focus"), "Cprevious")
+                self.assertFalse(self.bot.get("writable"))
+
+    async def test_disabled_and_relay_notifications(self):
+        self.bot.put("relay:client", "1")
+        with patch.object(pilot, "catalog") as catalog:
+            await self.bot.desktop_notice("C1", "turn", "已完成", ())
+            self.bot.set_alerts(True)
+            await self.bot.desktop_notice("C1", "turn", "已完成", ("turn", "client"))
+            catalog.assert_not_called()
+        self.bot.send.assert_not_called()
+        await self.bot.dispatch(pilot.shortcut("/notify off"))
+        self.assertFalse(self.bot.alerts_enabled())
+
     async def test_write(self):
         with (
             patch.object(pilot, "catalog", return_value={}),
@@ -590,6 +656,41 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 ["C10"],
             )
             self.assertEqual(self.bot.get("focus"), "Cnew")
+
+    async def test_remember_agent_without_restoring_expired_focus(self):
+        rows = {k: (100, pilot.TEST, k, None) for k in ("C1", "A1")}
+        with patch.object(pilot, "catalog", return_value=rows):
+            await self.bot.dispatch("新建 Codex test")
+            await self.bot.dispatch("切换到 Claude")
+            self.bot.db.execute("delete from routes")
+            bot = pilot.Pilot()
+            self.addCleanup(bot.db.close)
+            bot.send = AsyncMock()
+            await bot.dispatch("工作台", origin="old")
+            _, body, buttons = bot.send.await_args.args
+            self.assertIn(("当前 Claude", ""), buttons)
+            self.assertIn("进入会话 A1", dict(buttons).values())
+            self.assertNotIn("进入会话 C1", dict(buttons).values())
+            self.assertFalse(bot.get("focus"))
+            await bot.dispatch("项目")
+            self.assertIn("Claude", bot.send.await_args.args[1])
+            await bot.dispatch("新建会话")
+            self.assertTrue(bot.get("focus").startswith("Anew"))
+            await bot.dispatch("切换到 Codex")
+            await bot.dispatch("退出")
+            await bot.dispatch("工作台")
+            self.assertIn(("当前 Codex", ""), bot.send.await_args.args[2])
+            self.assertFalse(bot.get("focus"))
+
+    async def test_migrate_old_expired_agent(self):
+        self.bot.put("focus", "C123", -1)
+        bot = pilot.Pilot()
+        self.addCleanup(bot.db.close)
+        bot.send = AsyncMock()
+        with patch.object(pilot, "catalog", return_value={}):
+            await bot.dispatch("/")
+        self.assertIn(("当前 Codex", ""), bot.send.await_args.args[2])
+        self.assertFalse(bot.get("focus"))
 
     async def test_board_recent_direct_entry(self):
         rows = {

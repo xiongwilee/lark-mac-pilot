@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+import desktop_alerts
 import rendering
 import review
 import sidebar
@@ -19,6 +20,7 @@ from decisions import Decisions
 from engines import (
     EngineError,
     check_claude_available,
+    desktop_history,
     desktop_result,
     open_claude_desktop,
     run,
@@ -49,6 +51,9 @@ SHORTCUTS = {
     "/claude": "切换到 Claude",
     "/windows": "选择窗口截图",
     "/screen": "全屏截图",
+    "/notify": "桌面通知",
+    "/notify on": "开启桌面通知",
+    "/notify off": "关闭桌面通知",
     "/pending": "等待我回答",
     "/status": "状态",
     "/stop": "停止",
@@ -63,6 +68,7 @@ SHORTCUT_HELP = """**导航**
 `/codex` 切换到 Codex　`/claude` 切换到 Claude
 
 **任务和截图**
+`/notify` 桌面任务通知开关
 `/pending` 等待选择　`/status` 任务状态
 `/windows` 选择窗口　`/screen` 截取主屏幕
 `/stop` 停止当前任务或等待　`/exit` 退出会话
@@ -265,6 +271,16 @@ class Pilot:
         self.db.execute(
             "create table if not exists routes(id text primary key, value text, expiry real)"
         )
+        self.db.execute(
+            "create table if not exists preferences(owner text primary key, agent text)"
+        )
+        # Upgrade even an expired focus, without restoring its conversation.
+        self.db.execute(
+            "insert or ignore into preferences(owner,agent) "
+            "select ?,substr(value,1,1) from routes where id='focus' "
+            "and substr(value,1,1) in ('A','C')",
+            (self.owner,),
+        )
         self.jobs = {}
         self.decisions = Decisions(self)
         self.pending = {}
@@ -374,7 +390,11 @@ class Pilot:
                     self.put(mid, target, 86400)
                 for (_, code), (_, cmd) in zip(codes, buttons):
                     if code and code != "home":
-                        self.put(mid + ":" + code, cmd, 1800)
+                        self.put(
+                            mid + ":" + code,
+                            cmd,
+                            86400 if cmd.startswith("通知进入 ") else 1800,
+                        )
                 print("sent", title.split(" · ")[0], interactive, flush=True)
                 return mid
             except Exception:
@@ -432,16 +452,70 @@ class Pilot:
             if board := self.get("board"):
                 await self.dispatch("状态", origin=board)
 
-    def select(self, key, p):
+    def select(self, key, p, *, writable=False):
+        self.put("writable", key if writable else "")
+        self.db.execute(
+            "insert or replace into preferences(owner,agent) values(?,?)",
+            (self.owner, key[0]),
+        )
         self.put("focus", key)
         self.put("label:" + key, ENG[key[0]] + " · " + context_name(p), 86400)
         self.put("dir:" + key, str(p), 86400)
         self.put("last:" + str(p) + ":" + key[0], key, 86400)
 
+    def alerts_enabled(self):
+        return self.get("alerts:" + self.owner) == "on"
+
+    def set_alerts(self, enabled):
+        self.put("alerts:" + self.owner, "on" if enabled else "off", float("inf"))
+
+    async def desktop_notice(self, key, event, status, identifiers):
+        marker = f"notice:{key}:{event}"
+        if (
+            not self.alerts_enabled()
+            or self.get(marker)
+            or any(value and self.get("relay:" + value) for value in identifiers)
+        ):
+            return
+        row = (await aio.to_thread(catalog)).get(key)
+        if not row or not self.alerts_enabled():
+            return
+        _, path, title, _ = row
+        label = ENG[key[0]] + " · " + safe(context_name(path))
+        body = label + "\n" + safe(" ".join(title.split()))[:100]
+        if status in ("需要确认", "需要授权"):
+            body += "\n请在桌面处理原来的提问或授权，进入会话不会自动批准。"
+        body += "\n\n当前对话保持不变。"
+        # Do not bind replies, change focus, or overwrite /last.
+        await self.send(
+            "桌面任务 · " + status, body, [("进入此会话（可写）", "通知进入 " + key)]
+        )
+        self.put(marker, "1", 86400)
+
     async def dispatch(self, cmd, reply="", origin=""):
         send = self.send
         current = self.get("focus")
+        preferred = self.db.execute(
+            "select agent from preferences where owner=?", (self.owner,)
+        ).fetchone()
+        agent = current[:1] or (
+            preferred[0] if preferred and preferred[0] in ENG else ""
+        )
         target = self.get(reply) if reply else current
+        if cmd in ("桌面通知", "开启桌面通知", "关闭桌面通知"):
+            if cmd != "桌面通知":
+                self.set_alerts(cmd == "开启桌面通知")
+            enabled = self.alerts_enabled()
+            return await send(
+                "桌面通知 · " + ("已开启" if enabled else "已关闭"),
+                "接收 Codex 和 Claude 桌面任务完成、需要确认的提醒。仅点击进入才会切换会话。",
+                [
+                    ("关闭桌面通知", "关闭桌面通知")
+                    if enabled
+                    else ("开启桌面通知", "开启桌面通知"),
+                    HOME_BUTTON,
+                ],
+            )
         if cmd == "快捷指令":
             return await send(
                 "Mac Pilot · 快捷指令",
@@ -484,13 +558,13 @@ class Pilot:
         if cmd == "选择窗口截图":
             cmd = "选择画面"
         if cmd == "新建会话":
-            if not current:
+            if not agent:
                 return await send(
                     "新建会话",
                     "选择 Agent，使用独立目录。",
                     [(name, f"新建 {name} --standalone") for name in ENG.values()],
                 )
-            cmd = f"新建 {ENG[current[0]]} --standalone"
+            cmd = f"新建 {ENG[agent]} --standalone"
         # Old "截图" callbacks opened a picker. Do not expand what they capture.
         if cmd == "截图":
             cmd = "选择画面" if origin else "全屏截图"
@@ -571,6 +645,7 @@ class Pilot:
                 key = e + "new" + secrets.token_hex(8)
             self.select(key, p)
             current = key
+            agent = e
             cmd = "状态"
         if cmd in (
             "工作台",
@@ -596,15 +671,18 @@ class Pilot:
                     f"{j['label']} · {j['stage']} · {int(time.time() - j['start'])} 秒"
                 )
             recent = []
-            if current:
-                info.insert(0, "当前 · " + self.get("label:" + current))
+            if agent:
+                if current:
+                    info.insert(0, "当前 · " + self.get("label:" + current))
+                else:
+                    info.insert(0, f"当前 · {ENG[agent]} · 请选择或新建会话。")
                 try:
                     records = await aio.to_thread(catalog)
                 except (OSError, sqlite3.Error, ValueError):
                     records = {}
                     info.append("会话暂时无法读取，请刷新。")
                 for key, (ts, path, title, _) in records.items():
-                    if key[0] != current[0]:
+                    if key[0] != agent:
                         continue
                     title = safe(" ".join(title.split())) or "未命名会话"
                     short = title[:32] + "…" if len(title) > 32 else title
@@ -619,7 +697,7 @@ class Pilot:
                 info.insert(0, "选择项目，或切换 Agent 开始无项目会话。")
             agents = [
                 (f"当前 {name}", "")
-                if current.startswith(code)
+                if agent == code
                 else (f"切换到 {name}", f"切换到 {name}")
                 for code, name in ENG.items()
             ]
@@ -650,7 +728,9 @@ class Pilot:
                 groups=[
                     (heading, [len(row) for row in rows]) for heading, rows in sections
                 ],
-                footer="默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
+                footer="可写会话，直接发送任务，每轮确认后执行。\n/help 快捷指令 · /last 最近结果"
+                if current and self.get("writable") == current
+                else "默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
                 and (
@@ -662,10 +742,11 @@ class Pilot:
             )
         if cmd == "退出":
             self.put("focus", "")
+            self.put("writable", "")
             self.pending.clear()
             return await send("Mac Pilot", "已退出，运行中的任务会继续。")
         if cmd == "按项目查看" or cmd == "项目" or cmd.startswith("项目 "):
-            engine = current[:1]
+            engine = agent
             paths, counts = await aio.to_thread(
                 lambda: project_index(engine, catalog())
             )
@@ -712,7 +793,7 @@ class Pilot:
                 if len(parts) != 4 or not all(x.isdecimal() for x in parts[1:3]):
                     return await send("项目不可用", "请重新选择项目。")
                 _, parent, offset, name = parts
-                project = await aio.to_thread(resolve_project, name, current[:1])
+                project = await aio.to_thread(resolve_project, name, agent)
                 if not project:
                     return await send("项目不可用", "请重新选择项目。")
                 start = int(offset)
@@ -722,7 +803,7 @@ class Pilot:
                 num, _, q = cmd[3:].partition(" ")
                 start = int(num) if num.isdecimal() else 0
                 q = q.strip()
-            engine = current[:1]
+            engine = agent
             scope = ENG.get(engine, "全部 Agent")
             keys = [
                 k
@@ -823,17 +904,41 @@ class Pilot:
             return await send(
                 "Claude · " + context_name(path), body, [HOME_BUTTON], target=key
             )
-        if cmd.startswith(("查看 ", "继续 ", "进入会话 ")):
+        if cmd.startswith(("查看 ", "继续 ", "进入会话 ", "通知进入 ")):
             parts = cmd.split()
             k = parts[1]
             if k.isdigit():
                 k = self.get("num:" + k)
-                if current and not k.startswith(current[0]):
+                if agent and not k.startswith(agent):
                     k = ""
             if k not in rows:
                 return await send("会话不可用", "请重新打开最近会话。")
             ts, p, title, file = rows[k]
             label = ENG[k[0]] + " · " + context_name(p)
+            notice = parts[0] == "通知进入"
+            if notice:
+                if not origin:
+                    return await send("无法进入", "请点击原通知卡片。")
+                try:
+                    if k.startswith("A"):
+                        check_claude_available(k[1:])
+                    else:
+                        _, policy = await aio.to_thread(desktop_history, k[1:], p)
+                        if policy not in ("项目可写", "完整访问"):
+                            raise EngineError(
+                                "桌面会话的写入权限未确认。请先在 Codex 检查项目权限。"
+                            )
+                except (EngineError, OSError, sqlite3.Error) as err:
+                    reason = (
+                        str(err)
+                        if isinstance(err, EngineError)
+                        else "暂时无法核实桌面状态。"
+                    )
+                    return await send(
+                        "未切换 · 保留当前对话",
+                        reason,
+                        [("重新尝试进入", "通知进入 " + k)],
+                    )
             if parts[0] == "继续":
                 self.select(k, p)
                 return await send(
@@ -849,9 +954,9 @@ class Pilot:
             if offset:
                 hist = hist[:-offset]
             back = parts[3] if len(parts) > 3 else ""
-            direct = parts[0] == "进入会话"
+            direct = notice or parts[0] == "进入会话"
             if direct:
-                self.select(k, p)
+                self.select(k, p, writable=notice)
                 back = "board"
             active = back == "board" and (direct or current == k)
             buttons = (
@@ -878,7 +983,13 @@ class Pilot:
             )
             return await send(
                 label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
-                ("已进入会话，直接发消息即可继续。\n\n" if active else "")
+                (
+                    "已进入可写会话。直接发送任务，每轮确认后执行。\n\n"
+                    if active and self.get("writable") == k
+                    else "已进入会话，直接发消息即可继续。\n\n"
+                    if active
+                    else ""
+                )
                 + "**"
                 + (" ".join(title.split()) or "未命名会话")
                 + "**\n\n"
@@ -939,22 +1050,26 @@ class Pilot:
                 return await send(
                     label + " · 未提交", str(exc), [HOME_BUTTON], target=target
                 )
-        if not write and cmd.startswith("修改 "):
+        writable = target == current and self.get("writable") == target
+        if not write and (writable or cmd.startswith("修改 ")):
+            task = cmd.removeprefix("修改 ")
             if len(cmd) > 900:
                 return await send(label, "写入申请最多 900 字，请精简后重试。")
             code = secrets.token_hex(4)
             self.pending = {k: v for k, v in self.pending.items() if v[0] > time.time()}
-            self.pending[code] = (time.time() + 180, target, cmd[3:])
+            self.pending[code] = (time.time() + 180, target, task)
             return await send(
                 label,
                 "允许本轮修改项目文件，可能覆盖或删除内容。请确认桌面没有并发编辑。3 分钟内回复「批准 "
                 + code
                 + "」或点击按钮。\n"
-                + cmd[3:][:900],
+                + task[:900],
                 [("拒绝", "拒绝 " + code), ("批准本轮", "批准 " + code)],
             )
         if target == current:
             self.put("focus", target)
+            if writable:
+                self.put("writable", target)
         jid = secrets.token_hex(5)
         mid = await send(
             label,
@@ -1045,6 +1160,7 @@ class Pilot:
                 )
 
         job["target"] = target
+        job["relay"] = lambda value: self.put("relay:" + value, "1", 86400)
         job["remember"] = remember
         job["reserve"] = reserve
 
@@ -1153,7 +1269,9 @@ class Pilot:
             else:
                 dest, body = await run(e, sid, p, cmd, write, job)
             if self.get("focus") == key:
-                self.select(dest, p)
+                self.select(
+                    dest, p, writable=self.get("writable") == key and dest == key
+                )
             if key != dest:
                 self.put("alias:" + key, dest, 86400)
             self.put("label:" + dest, job["label"], 86400)
@@ -1315,7 +1433,9 @@ async def main():
     await bot.restore_progress()
     first = aio.create_task(listen(bot, "im.message.receive_v1"))
     await aio.sleep(2)
-    await aio.gather(first, listen(bot, "card.action.trigger"))
+    await aio.gather(
+        first, listen(bot, "card.action.trigger"), desktop_alerts.monitor(bot, HOME)
+    )
 
 
 if __name__ == "__main__":

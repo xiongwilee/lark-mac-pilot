@@ -246,6 +246,8 @@ async def desktop_result(stream, sid, client_id, job):
 
 async def desktop_turn(proc, sid, cwd, prompt, job):
     path, policy = await aio.to_thread(desktop_history, sid, cwd)
+    if job.get("write") and policy not in ("项目可写", "完整访问"):
+        raise EngineError("原会话的写入权限未确认，未向桌面提交。")
     choice = await job["ask"](
         dict(
             buttonsOnly=True,
@@ -263,6 +265,8 @@ async def desktop_turn(proc, sid, cwd, prompt, job):
     if job.get("reserve"):
         job["reserve"]()
     client_id = str(uuid.uuid4())
+    if job.get("relay"):
+        job["relay"](client_id)
     with path.open("rb") as stream:
         stream.seek(0, 2)
         job["desktop"] = True
@@ -329,6 +333,10 @@ async def codex(proc, sid, cwd, prompt, write, job):
                 raise EngineError(
                     f"Codex {stage}失败（错误码 {error.get('code', '未知')}）。"
                 )
+            if i == 0 and job.get("relay"):
+                turn_id = d.get("result", {}).get("turn", {}).get("id")
+                if turn_id:
+                    job["relay"](turn_id)
             if i == 1:
                 await put(proc, dict(method="initialized"))
                 opts = dict(
