@@ -27,6 +27,7 @@ from engines import (
     open_claude_desktop,
     release_claude,
     run,
+    side_answer,
 )
 from history import HOME, messages, sessions
 
@@ -68,6 +69,9 @@ SHORTCUT_HELP = """**导航**
 `/recent` 最近会话　`/projects` 项目列表
 `/search 关键词` 搜索会话　`/new` 新建无项目会话
 
+**只追问，不接管**
+`/btw 问题` 或 `/side 问题`，引用追问结果可继续问。
+
 **切换 Agent**
 `/takeover` 接管当前会话
 `/codex` 切换到 Codex　`/claude` 切换到 Claude
@@ -79,6 +83,28 @@ SHORTCUT_HELP = """**导航**
 `/stop` 停止当前任务或等待　`/exit` 退出会话
 
 发送 `/help` 重新查看。"""
+
+
+SIDE = re.compile(r"^(?:[/／](?:btw|side)|追问)(?:\s+|$)", re.I)
+
+
+def side_button(key):
+    return ("只追问", "旁问 " + key)
+
+
+def side_history(file, engine):
+    # Limit both per-message size and the total sent to the matching agent.
+    recent = deque(
+        ((who, safe(body)[-4000:]) for who, body in messages(file, engine)), maxlen=24
+    )
+    context = []
+    left = 24000
+    for who, body in reversed(recent):
+        context.append((who, body[-left:]))
+        left -= len(body)
+        if left <= 0:
+            break
+    return context[::-1]
 
 
 def shortcut(text):
@@ -288,6 +314,8 @@ class Pilot:
         )
         self.jobs = {}
         self.transfers = {}
+        self.side_tasks = {}
+        self.side_cards = {}
         self.decisions = Decisions(self)
         self.pending = {}
         self.results = {}
@@ -357,7 +385,7 @@ class Pilot:
                         self.put(
                             update + ":" + code,
                             cmd,
-                            86400 if cmd.startswith("通知进入 ") else 1800,
+                            86400 if cmd.startswith(("通知进入 ", "旁问 ")) else 1800,
                         )
                 if target:
                     self.put(update, target, 86400)
@@ -403,7 +431,7 @@ class Pilot:
                         self.put(
                             mid + ":" + code,
                             cmd,
-                            86400 if cmd.startswith("通知进入 ") else 1800,
+                            86400 if cmd.startswith(("通知进入 ", "旁问 ")) else 1800,
                         )
                 print("sent", title.split(" · ")[0], interactive, flush=True)
                 return mid
@@ -451,6 +479,8 @@ class Pilot:
         reply = d.get("reply_to", "")
         if not origin and not reply:
             cmd = shortcut(cmd)
+        if not origin and (SIDE.match(cmd) or (reply and reply in self.side_cards)):
+            return await self.dispatch(cmd, reply)
         if await self.decisions.route(cmd, reply, origin):
             return
         await self.dispatch(cmd, reply, origin)
@@ -506,7 +536,7 @@ class Pilot:
             return await self.send(
                 label + " · 未接管",
                 str(err) + " 当前对话保持不变，消息未提交。",
-                [("重新检查", "通知进入 " + key), HOME_BUTTON],
+                [side_button(key), ("重新检查", "通知进入 " + key), HOME_BUTTON],
             )
         if not worker:
             return await self.send(
@@ -520,14 +550,17 @@ class Pilot:
         self.transfers[token] = (now + 180, key, path, worker, task)
         body = (
             safe(title)[:100]
-            + "\n仅停止这个空闲会话的桌面进程，保留历史和其他会话。桌面可能提示连接断开。接管后可持续写入。按钮 3 分钟内有效。"
+            + "\n「只追问」保留桌面进程，仅根据近期对话回答。选择释放会停止这个空闲会话的进程并接管，桌面可能断开。按钮 3 分钟内有效。"
         )
         if task is not None:
-            body += "\n\n同时发送刚才的消息：\n" + safe(task)[:300]
+            body += "\n\n刚才的消息：\n" + safe(task)[:300]
         return await self.send(
             label + " · 桌面占用中",
             body,
             [
+                side_button(key)
+                if task is None
+                else ("只追问，不释放", "旁问原文 " + token),
                 ("释放并接管" if task is None else "释放并发送", "释放接管 " + token),
                 HOME_BUTTON,
             ],
@@ -567,6 +600,84 @@ class Pilot:
         await self.show_result("", "桌面任务 · " + status, parts, key, notice=True)
         self.put(marker, "1", 86400)
 
+    def remember_side(self, mid, key, history):
+        if mid:
+            self.side_cards[mid] = (key, history)
+            value = self.side_cards[mid]
+
+            def expire():
+                if self.side_cards.get(mid) is value:
+                    self.side_cards.pop(mid)
+
+            aio.get_running_loop().call_later(1800, expire)
+
+    async def ask_side(self, key, question, history=()):
+        if key:
+            key = self.get("alias:" + key) or key
+        row = (await aio.to_thread(catalog)).get(key)
+        if not row or not row[3] or not row[3].is_file():
+            return await self.send(
+                "无法追问",
+                "请先选择有历史消息的会话，或引用有效的任务卡片。",
+                [HOME_BUTTON],
+            )
+        title = ENG[key[0]] + " · 只追问 · " + safe(context_name(row[1]))[:48]
+        if not question:
+            mid = await self.send(
+                title,
+                safe(row[2])[:100]
+                + "\n请在 30 分钟内引用回复这张卡片。仅参考近期对话，不接管、不写入原会话。",
+                [HOME_BUTTON],
+            )
+            self.remember_side(mid, key, history)
+            return
+        if key in self.side_tasks:
+            return await self.send(title, "这条会话的追问仍在回答中，请稍后再问。")
+        if len(question) > 4000:
+            return await self.send(title, "追问最多 4000 字，请精简后重试。")
+        await self.send(
+            title, "已收到追问。只参考近期对话，不影响主任务。", [HOME_BUTTON]
+        )
+        self.side_tasks[key] = aio.create_task(
+            self.answer_side(key, row[3], title, question, history)
+        )
+
+    async def answer_side(self, key, file, title, question, history):
+        try:
+            try:
+                context = await aio.to_thread(side_history, file, key[0])
+                if not context:
+                    raise EngineError("暂时没有可读取的对话，请稍后重试。")
+                answer = safe(await side_answer(key[0], [*context, *history], question))
+            except (
+                EngineError,
+                TimeoutError,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                detail = (
+                    str(exc)
+                    if isinstance(exc, EngineError)
+                    else "追问超时或无法读取对话，请稍后重试。"
+                )
+                await self.send(title, detail + " 原会话未变更。", [HOME_BUTTON])
+                return
+            follow = [
+                *history,
+                ("我", safe(question)[:1200]),
+                (ENG[key[0]], answer[:1800]),
+            ][-8:]
+            await self.show_result(
+                "", title, rendering.pages(answer, 2900), key, side=follow
+            )
+        except Exception as exc:
+            print("side delivery error", type(exc).__name__, flush=True)
+        finally:
+            self.side_tasks.pop(key, None)
+
     async def dispatch(self, cmd, reply="", origin=""):
         send = self.send
         current = self.get("focus")
@@ -577,6 +688,23 @@ class Pilot:
             preferred[0] if preferred and preferred[0] in ENG else ""
         )
         target = self.get(reply) if reply else current
+        if not origin:
+            match = SIDE.match(cmd)
+            if match or (reply and reply in self.side_cards):
+                key, history = self.side_cards.get(
+                    reply,
+                    (target or (self.get("notice-side:" + reply) if reply else ""), ()),
+                )
+                return await self.ask_side(
+                    key, cmd[match.end() :].strip() if match else cmd, history
+                )
+        if origin and cmd.startswith("旁问 "):
+            return await self.ask_side(cmd.split()[1], "")
+        if origin and cmd.startswith("旁问原文 "):
+            request = self.transfers.pop(cmd.split()[-1], None)
+            if not request or request[0] < time.monotonic() or not request[4]:
+                return await send("追问已失效", "请重新发送 /btw 问题。", [HOME_BUTTON])
+            return await self.ask_side(request[1], request[4])
         if cmd in ("接管当前会话", "接管"):
             if not current or current[1:].startswith("new"):
                 return await send(
@@ -629,9 +757,15 @@ class Pilot:
         if origin and cmd.startswith("结果页 "):
             result = self.results.get(origin)
             if result and result[0] > time.monotonic():
-                _, title, parts, dest, notice = result
+                _, title, parts, dest, notice, side = result
                 await self.show_result(
-                    origin, title, parts, dest, int(cmd.split()[1]), notice=notice
+                    origin,
+                    title,
+                    parts,
+                    dest,
+                    int(cmd.split()[1]),
+                    notice=notice,
+                    side=side,
                 )
             else:
                 await send(
@@ -772,7 +906,15 @@ class Pilot:
             sections = []
             if current in records:
                 sections.append(
-                    ("当前会话", [[self.takeover_button(current, current=True)]])
+                    (
+                        "当前会话",
+                        [
+                            [
+                                self.takeover_button(current, current=True),
+                                side_button(current),
+                            ]
+                        ],
+                    )
                 )
             for code, name in ENG.items():
                 recent = []
@@ -1115,7 +1257,7 @@ class Pilot:
                 buttons.append(("更早消息", f"查看 {k} {offset + 4} {back}"))
             if offset:
                 buttons.append(("更新消息", f"查看 {k} {max(0, offset - 4)} {back}"))
-            buttons.append(self.takeover_button(k))
+            buttons.extend([self.takeover_button(k), side_button(k)])
             buttons.append(new_button(k[0], p))
             buttons.extend(desktop_buttons(k))
             preview = "\n\n---\n\n".join(
@@ -1366,16 +1508,18 @@ class Pilot:
         job["ask"] = ask
         job["task"] = aio.create_task(self.work(target, e, sid, p, cmd, write, job))
 
-    async def show_result(self, mid, title, parts, dest, index=0, *, notice=False):
+    async def show_result(
+        self, mid, title, parts, dest, index=0, *, notice=False, side=None
+    ):
         buttons = []
         if len(parts) > 1:
             if index:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
-        if dest and not dest[1:].startswith("new"):
-            buttons.append(self.takeover_button(dest))
-        if not notice:
+        if side is None and dest and not dest[1:].startswith("new"):
+            buttons.extend([self.takeover_button(dest), side_button(dest)])
+        if not notice and side is None:
             buttons.extend(desktop_buttons(dest))
         buttons.append(HOME_BUTTON)
         suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
@@ -1383,16 +1527,21 @@ class Pilot:
             title + suffix,
             parts[index],
             buttons,
-            target="" if notice else dest,
+            target="" if notice or side is not None else dest,
+            footer="引用回复可继续追问 · 30 分钟内有效" if side is not None else "",
             rich=True,
             update=mid,
             edit_only=bool(mid),
         )
+        if message and notice:
+            self.put("notice-side:" + message, dest, 86400)
+        if side is not None:
+            self.remember_side(message, dest, side)
         if message and len(parts) > 1:
             now = time.monotonic()
             self.results = {k: v for k, v in self.results.items() if v[0] > now}
             expires = now + 1800
-            self.results[message] = (expires, title, parts, dest, notice)
+            self.results[message] = (expires, title, parts, dest, notice, side)
 
             def expire():
                 if self.results.get(message, (None,))[0] == expires:

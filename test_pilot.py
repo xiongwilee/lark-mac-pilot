@@ -33,6 +33,108 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             content="工作台",
         )
 
+    async def test_side_during_busy_task_and_quoted_followup(self):
+        file = pilot.TEST / "history.jsonl"
+        file.touch()
+        for key, command in (("A1", "/btw 为什么"), ("C1", "／SIDE 为什么")):
+            self.bot.select(key, pilot.TEST, policy="active")
+            self.bot.put("latest:chat", "keep")
+            self.bot.jobs[key] = {"cwd": pilot.TEST, "write": True}
+            self.bot.send.return_value = "reply" + key
+            with (
+                patch.object(
+                    pilot, "catalog", return_value={key: (1, pilot.TEST, "Title", file)}
+                ),
+                patch.object(pilot, "messages", return_value=[("我", "背景")]),
+                patch.object(pilot, "side_answer", return_value="答案") as side,
+                patch.object(pilot, "check_claude_available") as check,
+                patch.object(pilot, "run") as main,
+            ):
+                await self.bot.event(
+                    {**self.event, "message_id": key, "content": command}
+                )
+                await self.bot.side_tasks[key]
+                side.assert_awaited_once_with(key[0], [("我", "背景")], "为什么")
+                self.assertEqual(self.bot.access(key, pilot.TEST), "active")
+                self.bot.select("Cother", pilot.TEST)
+                await self.bot.event(
+                    {
+                        **self.event,
+                        "message_id": "follow" + key,
+                        "reply_to": "reply" + key,
+                        "content": "再说一下",
+                    }
+                )
+                await self.bot.side_tasks[key]
+                self.assertEqual(
+                    side.await_args.args[1][-2:],
+                    [("我", "为什么"), (pilot.ENG[key[0]], "答案")],
+                )
+                self.assertEqual(self.bot.get("focus"), "Cother")
+                self.assertEqual(self.bot.get("latest:chat"), "keep")
+                self.assertTrue(self.bot.jobs[key]["write"])
+                main.assert_not_called()
+                check.assert_not_called()
+
+    async def test_side_notice_and_release_are_exclusive(self):
+        self.bot.select("Cother", pilot.TEST)
+        file = pilot.TEST / "history.jsonl"
+        file.write_text('{"type":"user","message":{"content":"可见消息"}}\n')
+        self.bot.send.return_value = "card"
+        with (
+            patch.object(
+                pilot, "catalog", return_value={"A1": (1, pilot.TEST, "Title", file)}
+            ),
+            patch.object(pilot, "idle_desktop_session", return_value=(123, "start", 1)),
+            patch.object(pilot, "release_claude") as release,
+            patch.object(pilot, "side_answer", return_value="答案") as side,
+        ):
+            await self.bot.offer_release("A1", pilot.TEST, "Title", "为什么")
+            buttons = dict(self.bot.send.await_args.args[2])
+            await self.bot.dispatch(buttons["只追问，不释放"], origin="card")
+            await self.bot.side_tasks["A1"]
+            side.assert_awaited_once_with("A", [("我", "可见消息")], "为什么")
+            await self.bot.dispatch(buttons["释放并发送"], origin="card")
+            release.assert_not_called()
+            self.bot.send.return_value = "notice"
+            await self.bot.show_result("", "通知", ["内容"], "A1", notice=True)
+            action = dict(self.bot.send.await_args.args[2])["只追问"]
+            self.bot.send.return_value = "ask"
+            await self.bot.dispatch(action, origin="notice")
+            await self.bot.dispatch("问题", reply="ask")
+            await self.bot.side_tasks["A1"]
+            await self.bot.dispatch("/btw 为什么", reply="notice")
+            await self.bot.side_tasks["A1"]
+            self.assertEqual(side.await_count, 3)
+            self.assertEqual(self.bot.get("focus"), "Cother")
+            await self.bot.dispatch("/btw 为什么", reply="expired")
+            self.assertFalse(self.bot.side_tasks)
+            self.assertEqual(self.bot.send.await_args.args[0], "无法追问")
+
+    def test_side_context_limits_and_worker_isolation(self):
+        import engines
+
+        with patch.object(
+            pilot,
+            "messages",
+            return_value=[("我", "x" * 5000)] * 30
+            + [("Claude", "token: secret-value")],
+        ):
+            context = pilot.side_history(None, "A")
+            self.assertLessEqual(sum(len(s) for _, s in context), 24000)
+            self.assertNotIn("secret-value", str(context))
+        for e in ("A", "C"):
+            cmd = engines.side_command(e)
+            self.assertNotIn("--resume", cmd)
+            self.assertIn(
+                "--no-session-persistence" if e == "A" else "--ephemeral", cmd
+            )
+            if e == "A":
+                self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+            else:
+                self.assertIn("read-only", cmd)
+                self.assertIn("shell_tool", cmd)
+
     async def test_identity(self):
         for field, value in [
             ("sender_id", "other"),
@@ -71,6 +173,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.bot.select("Cprevious", pilot.TEST)
             self.bot.put("latest:chat", "previous")
             self.bot.set_alerts(True)
+            self.bot.send.return_value = "notification"
             self.bot.send.reset_mock()
             with (
                 patch.object(
@@ -1337,6 +1440,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             [
                 ("上一页", "结果页 0"),
                 ("接管此会话（可写）", "通知进入 A1"),
+                ("只追问", "旁问 A1"),
                 pilot.HOME_BUTTON,
             ],
         )

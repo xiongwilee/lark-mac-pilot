@@ -201,8 +201,8 @@ def rich_card(title, body, codes, *, markdown=True, groups=(), footer=""):
                 )
                 offset += width
             elements.append(dict(tag="hr"))
-        if footer:
-            elements.append(line(footer, "grey", "notation"))
+    if footer:
+        elements.append(line(footer, "grey", "notation"))
     for _, cols in rows:
         elements.append(dict(tag="column_set", flex_mode="none", columns=cols))
     return {
