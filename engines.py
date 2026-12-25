@@ -246,7 +246,14 @@ async def desktop_result(stream, sid, client_id, job):
             ) or last or "桌面任务已结束，请查看原会话。"
 
 
+LOCAL_PROJECT = "仅本地项目"
+
+
 async def desktop_turn(proc, sid, cwd, prompt, job):
+    if job.get("takeover") == LOCAL_PROJECT:
+        raise EngineError(
+            "桌面仍占用原会话。本次只授权了本地项目写入，未向桌面排队。请先在桌面释放此会话，再重发消息。"
+        )
     path, policy = await aio.to_thread(desktop_history, sid, cwd)
     if job.get("write") and policy not in ("项目可写", "完整访问"):
         raise EngineError("原会话的写入权限未确认，未向桌面提交。")
@@ -492,6 +499,31 @@ async def open_claude_desktop(sid, cwd):
     )
 
 
+def desktop_binary(binary, version):
+    """Match the fixed slot or the exact versioned installation used by Desktop."""
+    root = Path.home() / "Library/Application Support/Claude"
+    if not binary.is_relative_to(root):
+        return False
+    parts = binary.relative_to(root).parts
+    if parts[-4:] != ("claude.app", "Contents", "MacOS", "claude"):
+        return False
+    directories = parts[:-4]
+    fixed = directories in (("claude-code-fixed", "a"), ("claude-code-fixed", "b"))
+    installed = (
+        len(directories) == 3
+        and directories[0] == "claude-code"
+        and directories[1] == version
+        and re.fullmatch(r"\d+\.\d+\.\d+", directories[1])
+        and re.fullmatch(r"[0-9a-f]{12}", directories[2])
+    )
+    return bool(
+        (fixed or installed)
+        and binary.is_file()
+        and binary.resolve(strict=True) == binary
+        and os.access(binary, os.X_OK)
+    )
+
+
 def idle_desktop_session(sid, cwd):
     """Check a single macOS Claude Desktop worker, including PID reuse."""
     matches = []
@@ -534,7 +566,7 @@ def idle_desktop_session(sid, cwd):
     try:
         info = (
             subprocess.check_output(
-                ["/bin/ps", "-p", str(pid), "-o", "uid=,ppid=,lstart=,comm="],
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=,ppid=,lstart=,comm="],
                 env={"TZ": "UTC", "LC_ALL": "C"},
                 text=True,
                 timeout=2,
@@ -543,18 +575,17 @@ def idle_desktop_session(sid, cwd):
             .split(None, 7)
         )
         parent = subprocess.check_output(
-            ["/bin/ps", "-p", info[1], "-o", "comm="], text=True, timeout=2
+            ["/bin/ps", "-ww", "-p", info[1], "-o", "comm="], text=True, timeout=2
         ).strip()
-        root = Path.home() / "Library/Application Support/Claude/claude-code-fixed"
         binary = Path(info[7])
         if (
             info[0] != str(os.getuid())
             or " ".join(info[2:7]) != " ".join(item["procStart"].split())
-            or not binary.is_relative_to(root)
-            or binary.parts[-4:] != ("claude.app", "Contents", "MacOS", "claude")
             or parent != "/Applications/Claude.app/Contents/Helpers/disclaimer"
         ):
             raise EngineError("无法核实 Claude 桌面进程身份，未释放。")
+        if not desktop_binary(binary, item.get("version")):
+            raise EngineError("Claude 进程路径与已安装版本不匹配，未释放。")
     except (
         OSError,
         subprocess.SubprocessError,

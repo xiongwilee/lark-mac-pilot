@@ -137,6 +137,112 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.dispatch(pilot.shortcut("/notify off"))
         self.assertFalse(self.bot.alerts_enabled())
 
+    async def test_readonly_takeover_from_board_and_shortcut(self):
+        import engines
+
+        self.bot.select("C1", pilot.TEST)
+        self.bot.send.return_value = "confirm"
+        rows = {"C1": (1, pilot.TEST, "Title", None)}
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "desktop_history", return_value=(None, "只读")),
+            patch.object(pilot, "messages", return_value=[]),
+            patch.object(
+                pilot, "run", new_callable=AsyncMock, return_value=("C1", "ok")
+            ) as run,
+        ):
+            for route in ("工作台", pilot.shortcut("/takeover")):
+                await self.bot.dispatch(route)
+                button = dict(self.bot.send.await_args.args[2])["接管当前会话（可写）"]
+                self.assertEqual(button, "通知进入 C1")
+            await self.bot.dispatch(button, origin="board")
+            self.assertFalse(self.bot.get("writable"))
+            action = dict(self.bot.send.await_args.args[2])["允许项目写入并接管"]
+            await self.bot.dispatch(action, origin="other-card")
+            self.assertFalse(self.bot.get("writable"))
+            await self.bot.dispatch(action, origin="confirm")
+            self.assertEqual(self.bot.access("C1", pilot.TEST), engines.LOCAL_PROJECT)
+            await self.bot.dispatch("更新文档")
+            await self.bot.jobs["C1"]["task"]
+            self.assertEqual(
+                run.await_args.args[:5], ("C", "1", pilot.TEST, "更新文档", True)
+            )
+            self.assertIn(("已接管 · 可写", ""), self.bot.send.await_args.args[2])
+            await self.bot.dispatch("退出")
+            await self.bot.dispatch(action, origin="confirm")
+            self.assertFalse(self.bot.get("writable"))
+
+    async def test_local_takeover_cannot_queue_in_desktop(self):
+        import engines
+
+        with patch.object(engines, "queue_rpc") as queue:
+            with self.assertRaisesRegex(engines.EngineError, "未向桌面排队"):
+                await engines.desktop_turn(
+                    None, "1", pilot.TEST, "test", {"takeover": engines.LOCAL_PROJECT}
+                )
+            queue.assert_not_called()
+
+    def test_desktop_identity_versioned_install(self):
+        import json
+        import os
+
+        import engines
+
+        home = pilot.BASE
+        root = home / "Library/Application Support/Claude"
+        sessions = home / ".claude/sessions"
+        sessions.mkdir(parents=True)
+        stamp = "Thu Dec 24 22:28:46 2026"
+        item = dict(
+            pid=55,
+            sessionId="sid",
+            kind="interactive",
+            status="idle",
+            statusUpdatedAt=1,
+            cwd=str(pilot.TEST),
+            pidDomain="darwin",
+            entrypoint="claude-desktop",
+            version="2.1.358",
+            procStart=stamp,
+        )
+        (sessions / "55.json").write_text(json.dumps(item))
+        parent = "/Applications/Claude.app/Contents/Helpers/disclaimer"
+
+        def check(binary, start=stamp, launcher=parent):
+            info = f"{os.getuid()} 54 {start} {binary}"
+            with patch.object(
+                engines.subprocess, "check_output", side_effect=[info, launcher]
+            ):
+                return engines.idle_desktop_session("sid", pilot.TEST)
+
+        with (
+            patch.object(Path, "home", return_value=home),
+            patch.object(engines.os, "kill") as probe,
+        ):
+            for folder in (
+                "claude-code-fixed/a",
+                "claude-code/2.1.358/2e91923ba1d1",
+                "claude-code/2.1.357/2e91923ba1d1",
+                "claude-code/2.1.358/fake",
+            ):
+                binary = root / folder / "claude.app/Contents/MacOS/claude"
+                binary.parent.mkdir(parents=True)
+                binary.touch(mode=0o700)
+                if folder in (
+                    "claude-code-fixed/a",
+                    "claude-code/2.1.358/2e91923ba1d1",
+                ):
+                    self.assertEqual(check(binary), (55, stamp, 1))
+                    with self.assertRaises(engines.EngineError):
+                        check(binary, launcher="/tmp/disclaimer")
+                    with self.assertRaises(engines.EngineError):
+                        check(binary, start="Thu Dec 24 22:28:47 2026")
+                    binary.unlink()
+                    binary.symlink_to("/bin/sh")
+                with self.assertRaises(engines.EngineError):
+                    check(binary)
+            self.assertTrue(all(c.args == (55, 0) for c in probe.call_args_list))
+
     async def test_claude_release_and_send_once(self):
         key = "Atest"
         file = pilot.TEST / "test.jsonl"
@@ -900,7 +1006,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["更早消息"])
             self.assertIn(("返回工作台", "工作台"), self.bot.send.await_args.args[2])
             await self.bot.dispatch("状态")
-            self.assertIn("当前会话 · 无项目", self.bot.send.await_args.args[2][7][0])
+            labels = {cmd: label for label, cmd in self.bot.send.await_args.args[2]}
+            self.assertIn("当前会话 · 无项目", labels["进入会话 A1"])
+            self.assertEqual(labels["通知进入 A1"], "接管当前会话（可写）")
 
     async def test_sidebar_exact_routes_and_removal(self):
         first = pilot.BASE / "deep" / "folder" / "same"
@@ -1224,7 +1332,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.dispatch("结果页 1", origin="m")
         args, kw = self.bot.send.await_args
         self.assertEqual(args[1], "two")
-        self.assertEqual(args[2], [("上一页", "结果页 0"), pilot.HOME_BUTTON])
+        self.assertEqual(
+            args[2],
+            [
+                ("上一页", "结果页 0"),
+                ("接管此会话（可写）", "通知进入 A1"),
+                pilot.HOME_BUTTON,
+            ],
+        )
         self.assertEqual(kw["update"], "m")
         self.assertTrue(kw["edit_only"])
 
@@ -1328,7 +1443,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with patch.object(pilot, "cli", return_value={}) as api:
             await self.bot.show_result("m", "Codex", ["done"], "C1")
             card = json.loads(json.loads(api.await_args.kwargs["body"])["content"])
-            button = card["body"]["elements"][-1]["columns"][0]["elements"][0]
+            button = card["body"]["elements"][-1]["columns"][-1]["elements"][0]
             self.assertEqual(button["elements"][0]["text"]["content"], "回到工作台")
             value = button["behaviors"][0]["value"]
         self.bot.send = AsyncMock()

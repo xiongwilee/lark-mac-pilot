@@ -18,6 +18,7 @@ import review
 import sidebar
 from decisions import Decisions
 from engines import (
+    LOCAL_PROJECT,
     EngineError,
     check_claude_available,
     desktop_history,
@@ -49,6 +50,7 @@ SHORTCUTS = {
     "/recent": "最近会话",
     "/projects": "项目",
     "/new": "新建会话",
+    "/takeover": "接管当前会话",
     "/codex": "切换到 Codex",
     "/claude": "切换到 Claude",
     "/windows": "选择窗口截图",
@@ -67,6 +69,7 @@ SHORTCUT_HELP = """**导航**
 `/search 关键词` 搜索会话　`/new` 新建无项目会话
 
 **切换 Agent**
+`/takeover` 接管当前会话
 `/codex` 切换到 Codex　`/claude` 切换到 Claude
 
 **任务和截图**
@@ -453,7 +456,7 @@ class Pilot:
         await self.dispatch(cmd, reply, origin)
 
         if cmd.startswith(
-            ("新建 ", "继续 ", "进入会话 ", "通知进入 ", "释放接管 ")
+            ("新建 ", "继续 ", "进入会话 ", "通知进入 ", "释放接管 ", "本地接管 ")
         ) or cmd in (
             "退出",
             "新建会话",
@@ -484,6 +487,16 @@ class Pilot:
         ):
             return self.get("takeover")
         return ""
+
+    def takeover_button(self, key, *, current=False):
+        if (
+            self.get("focus") == key
+            and self.get("writable") == key
+            and self.get("takeover")
+        ):
+            return ("已接管 · 可写", "")
+        label = "接管当前会话（可写）" if current else "接管此会话（可写）"
+        return (label, "通知进入 " + key)
 
     async def offer_release(self, key, path, title, task=None):
         label = "Claude · " + context_name(path)
@@ -564,6 +577,19 @@ class Pilot:
             preferred[0] if preferred and preferred[0] in ENG else ""
         )
         target = self.get(reply) if reply else current
+        if cmd in ("接管当前会话", "接管"):
+            if not current or current[1:].startswith("new"):
+                return await send(
+                    "接管当前会话",
+                    "请先选择已有会话，或在新会话发送第一条消息。",
+                    [HOME_BUTTON],
+                )
+            return await send(
+                "接管当前会话",
+                self.get("label:" + current)
+                + "\n接管后可持续写入。桌面 Codex 可能有完整文件、网络和插件权限。",
+                [self.takeover_button(current, current=True), HOME_BUTTON],
+            )
         if cmd in ("桌面通知", "开启桌面通知", "关闭桌面通知"):
             if cmd != "桌面通知":
                 self.set_alerts(cmd == "开启桌面通知")
@@ -744,6 +770,10 @@ class Pilot:
                 records = {}
                 info.append("会话暂时无法读取，请刷新。")
             sections = []
+            if current in records:
+                sections.append(
+                    ("当前会话", [[self.takeover_button(current, current=True)]])
+                )
             for code, name in ENG.items():
                 recent = []
                 for key, (ts, path, title, _) in records.items():
@@ -993,7 +1023,7 @@ class Pilot:
                 return await self.dispatch("通知进入 " + key, origin=origin)
             self.select(key, path, policy="Claude")
             return await self.submit(key, key, rows, task, False)
-        if cmd.startswith(("查看 ", "继续 ", "进入会话 ", "通知进入 ")):
+        if cmd.startswith(("查看 ", "继续 ", "进入会话 ", "通知进入 ", "本地接管 ")):
             parts = cmd.split()
             k = parts[1]
             if k.isdigit():
@@ -1005,12 +1035,22 @@ class Pilot:
             ts, p, title, file = rows[k]
             label = ENG[k[0]] + " · " + context_name(p)
             policy = None
-            notice = parts[0] == "通知进入"
+            local = parts[0] == "本地接管"
+            notice = local or parts[0] == "通知进入"
             if notice:
                 if not origin:
-                    return await send("无法进入", "请点击原通知卡片。")
+                    return await send("无法进入", "请点击会话卡片上的接管按钮。")
                 try:
-                    if k.startswith("A"):
+                    if local:
+                        if not k.startswith("C") or self.get(
+                            "local-project:" + origin
+                        ) != k + ":" + str(p):
+                            return await send(
+                                "接管已失效", "请重新点击接管按钮。", [HOME_BUTTON]
+                            )
+                        self.put("local-project:" + origin, "", 0)
+                        policy = LOCAL_PROJECT
+                    elif k.startswith("A"):
                         try:
                             check_claude_available(k[1:])
                         except EngineError:
@@ -1018,6 +1058,16 @@ class Pilot:
                         policy = "Claude"
                     else:
                         _, policy = await aio.to_thread(desktop_history, k[1:], p)
+                        if policy == "只读":
+                            mid = await send(
+                                label + " · 上一轮只读",
+                                safe(title)[:100]
+                                + "\n可在原会话申请项目写入，仅限当前项目。不会改变桌面权限。若桌面仍占用会话，任务不会提交。",
+                                [("允许项目写入并接管", "本地接管 " + k), HOME_BUTTON],
+                            )
+                            if mid:
+                                self.put("local-project:" + mid, k + ":" + str(p), 180)
+                            return
                         if policy not in ("项目可写", "完整访问"):
                             raise EngineError(
                                 "桌面会话的写入权限未确认。请先在 Codex 检查项目权限。"
@@ -1038,7 +1088,7 @@ class Pilot:
                 return await send(
                     label,
                     "已切换，直接发消息即可继续。\n" + title,
-                    [new_button(k[0], p), *desktop_buttons(k)],
+                    [self.takeover_button(k), new_button(k[0], p), *desktop_buttons(k)],
                     target=k,
                 )
             offset = min(5000, max(0, int(parts[2]))) if len(parts) > 2 else 0
@@ -1065,8 +1115,7 @@ class Pilot:
                 buttons.append(("更早消息", f"查看 {k} {offset + 4} {back}"))
             if offset:
                 buttons.append(("更新消息", f"查看 {k} {max(0, offset - 4)} {back}"))
-            if not self.access(k, p):
-                buttons.append(("接管此会话（可写）", "通知进入 " + k))
+            buttons.append(self.takeover_button(k))
             buttons.append(new_button(k[0], p))
             buttons.extend(desktop_buttons(k))
             preview = "\n\n---\n\n".join(
@@ -1144,7 +1193,7 @@ class Pilot:
         if cmd == "文件" or cmd.startswith("取件 "):
             return await self.files(p, target, cmd)
         policy = self.access(target, p) if target == current else ""
-        if policy and e == "C":
+        if policy and policy != LOCAL_PROJECT and e == "C":
             try:
                 _, live = await aio.to_thread(desktop_history, sid, p)
             except (EngineError, OSError, sqlite3.Error):
@@ -1324,9 +1373,9 @@ class Pilot:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
-        if notice:
-            buttons.append(("接管此会话（可写）", "通知进入 " + dest))
-        else:
+        if dest and not dest[1:].startswith("new"):
+            buttons.append(self.takeover_button(dest))
+        if not notice:
             buttons.extend(desktop_buttons(dest))
         buttons.append(HOME_BUTTON)
         suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
@@ -1436,6 +1485,11 @@ class Pilot:
                 outcome = "已停止"
                 body = "已停止，已有改动不会回滚。"
         except EngineError as err:
+            if (
+                job.get("takeover") == LOCAL_PROJECT
+                and self.access(key, p) == LOCAL_PROJECT
+            ):
+                self.select(key, p, policy="")
             print("engine failure", safe(str(err)), flush=True)
             body = str(err)
         except Exception as err:
