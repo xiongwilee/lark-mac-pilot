@@ -22,7 +22,9 @@ from engines import (
     check_claude_available,
     desktop_history,
     desktop_result,
+    idle_desktop_session,
     open_claude_desktop,
+    release_claude,
     run,
 )
 from history import HOME, messages, sessions
@@ -282,6 +284,7 @@ class Pilot:
             (self.owner,),
         )
         self.jobs = {}
+        self.transfers = {}
         self.decisions = Decisions(self)
         self.pending = {}
         self.results = {}
@@ -445,15 +448,20 @@ class Pilot:
             return
         await self.dispatch(cmd, reply, origin)
 
-        if cmd.startswith(("新建 ", "继续 ", "进入会话 ")) or cmd in (
+        if cmd.startswith(
+            ("新建 ", "继续 ", "进入会话 ", "通知进入 ", "释放接管 ")
+        ) or cmd in (
             "退出",
             "新建会话",
         ):
             if board := self.get("board"):
                 await self.dispatch("状态", origin=board)
 
-    def select(self, key, p, *, writable=False):
-        self.put("writable", key if writable else "")
+    def select(self, key, p, *, policy=None):
+        if policy is None:
+            policy = self.access(key, p)
+        self.put("takeover", policy)
+        self.put("writable", key if policy else "")
         self.db.execute(
             "insert or replace into preferences(owner,agent) values(?,?)",
             (self.owner, key[0]),
@@ -462,6 +470,51 @@ class Pilot:
         self.put("label:" + key, ENG[key[0]] + " · " + context_name(p), 86400)
         self.put("dir:" + key, str(p), 86400)
         self.put("last:" + str(p) + ":" + key[0], key, 86400)
+
+    def access(self, key, path):
+        if (
+            key
+            and self.get("focus") == key
+            and self.get("writable") == key
+            and self.get("dir:" + key) == str(path)
+        ):
+            return self.get("takeover")
+        return ""
+
+    async def offer_release(self, key, path, title, task=None):
+        label = "Claude · " + context_name(path)
+        try:
+            worker = await aio.to_thread(idle_desktop_session, key[1:], path)
+        except EngineError as err:
+            return await self.send(
+                label + " · 未接管",
+                str(err) + " 当前对话保持不变，消息未提交。",
+                [("重新检查", "通知进入 " + key), HOME_BUTTON],
+            )
+        if not worker:
+            return await self.send(
+                label + " · 未接管",
+                "桌面占用已变化，请重新进入。",
+                [("重新检查", "通知进入 " + key)],
+            )
+        now = time.monotonic()
+        self.transfers = {k: v for k, v in self.transfers.items() if v[0] > now}
+        token = secrets.token_hex(12)
+        self.transfers[token] = (now + 180, key, path, worker, task)
+        body = (
+            safe(title)[:100]
+            + "\n仅停止这个空闲会话的桌面进程，保留历史和其他会话。桌面可能提示连接断开。接管后可持续写入。按钮 3 分钟内有效。"
+        )
+        if task is not None:
+            body += "\n\n同时发送刚才的消息：\n" + safe(task)[:300]
+        return await self.send(
+            label + " · 桌面占用中",
+            body,
+            [
+                ("释放并接管" if task is None else "释放并发送", "释放接管 " + token),
+                HOME_BUTTON,
+            ],
+        )
 
     def alerts_enabled(self):
         return self.get("alerts:" + self.owner) == "on"
@@ -485,10 +538,10 @@ class Pilot:
         body = label + "\n" + safe(" ".join(title.split()))[:100]
         if status in ("需要确认", "需要授权"):
             body += "\n请在桌面处理原来的提问或授权，进入会话不会自动批准。"
-        body += "\n\n当前对话保持不变。"
+        body += "\n\n不点击则保留当前对话。接管后持续可写，Codex 原会话沿用桌面权限。"
         # Do not bind replies, change focus, or overwrite /last.
         await self.send(
-            "桌面任务 · " + status, body, [("进入此会话（可写）", "通知进入 " + key)]
+            "桌面任务 · " + status, body, [("接管此会话（可写）", "通知进入 " + key)]
         )
         self.put(marker, "1", 86400)
 
@@ -728,8 +781,8 @@ class Pilot:
                 groups=[
                     (heading, [len(row) for row in rows]) for heading, rows in sections
                 ],
-                footer="可写会话，直接发送任务，每轮确认后执行。\n/help 快捷指令 · /last 最近结果"
-                if current and self.get("writable") == current
+                footer="已接管 · 可写，直接发送任务。\n/help 快捷指令 · /last 最近结果"
+                if current and self.get("writable") == current and self.get("takeover")
                 else "默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
@@ -743,6 +796,8 @@ class Pilot:
         if cmd == "退出":
             self.put("focus", "")
             self.put("writable", "")
+            self.put("takeover", "")
+            self.transfers.clear()
             self.pending.clear()
             return await send("Mac Pilot", "已退出，运行中的任务会继续。")
         if cmd == "按项目查看" or cmd == "项目" or cmd.startswith("项目 "):
@@ -904,6 +959,28 @@ class Pilot:
             return await send(
                 "Claude · " + context_name(path), body, [HOME_BUTTON], target=key
             )
+        if cmd.startswith("释放接管 "):
+            request = self.transfers.pop(cmd.split()[-1], None) if origin else None
+            if not request or request[0] < time.monotonic():
+                return await send("接管已失效", "请重新进入会话，未发送消息。")
+            _, key, path, worker, task = request
+            if key not in rows or rows[key][1] != path or not rows[key][3].is_file():
+                return await send("未接管", "原会话已变更。")
+            if any(j["cwd"] == path for j in self.jobs.values()):
+                return await send("项目忙", "请等待任务结束后重试。")
+            try:
+                await release_claude(key[1:], path, worker)
+                check_claude_available(key[1:])
+            except (EngineError, OSError) as exc:
+                return await send(
+                    "未接管",
+                    str(exc) if isinstance(exc, EngineError) else "无法释放目标进程。",
+                    [("重新检查", "通知进入 " + key)],
+                )
+            if task is None:
+                return await self.dispatch("通知进入 " + key, origin=origin)
+            self.select(key, path, policy="Claude")
+            return await self.submit(key, key, rows, task, False)
         if cmd.startswith(("查看 ", "继续 ", "进入会话 ", "通知进入 ")):
             parts = cmd.split()
             k = parts[1]
@@ -915,13 +992,18 @@ class Pilot:
                 return await send("会话不可用", "请重新打开最近会话。")
             ts, p, title, file = rows[k]
             label = ENG[k[0]] + " · " + context_name(p)
+            policy = None
             notice = parts[0] == "通知进入"
             if notice:
                 if not origin:
                     return await send("无法进入", "请点击原通知卡片。")
                 try:
                     if k.startswith("A"):
-                        check_claude_available(k[1:])
+                        try:
+                            check_claude_available(k[1:])
+                        except EngineError:
+                            return await self.offer_release(k, p, title)
+                        policy = "Claude"
                     else:
                         _, policy = await aio.to_thread(desktop_history, k[1:], p)
                         if policy not in ("项目可写", "完整访问"):
@@ -956,7 +1038,7 @@ class Pilot:
             back = parts[3] if len(parts) > 3 else ""
             direct = notice or parts[0] == "进入会话"
             if direct:
-                self.select(k, p, writable=notice)
+                self.select(k, p, policy=policy)
                 back = "board"
             active = back == "board" and (direct or current == k)
             buttons = (
@@ -971,6 +1053,8 @@ class Pilot:
                 buttons.append(("更早消息", f"查看 {k} {offset + 4} {back}"))
             if offset:
                 buttons.append(("更新消息", f"查看 {k} {max(0, offset - 4)} {back}"))
+            if not self.access(k, p):
+                buttons.append(("接管此会话（可写）", "通知进入 " + k))
             buttons.append(new_button(k[0], p))
             buttons.extend(desktop_buttons(k))
             preview = "\n\n---\n\n".join(
@@ -984,8 +1068,8 @@ class Pilot:
             return await send(
                 label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
                 (
-                    "已进入可写会话。直接发送任务，每轮确认后执行。\n\n"
-                    if active and self.get("writable") == k
+                    "已接管 · 可写。直接发送任务，切换、退出或闲置 30 分钟后结束接管。\n\n"
+                    if active and self.access(k, p)
                     else "已进入会话，直接发消息即可继续。\n\n"
                     if active
                     else ""
@@ -993,7 +1077,12 @@ class Pilot:
                 + "**"
                 + (" ".join(title.split()) or "未命名会话")
                 + "**\n\n"
-                + (preview or "暂无可显示的历史消息。"),
+                + (preview or "暂无可显示的历史消息。")
+                + (
+                    "\n\n接管后沿用桌面权限，可能有完整文件、网络和插件访问权限。"
+                    if k.startswith("C") and not self.access(k, p)
+                    else ""
+                ),
                 buttons,
                 k,
                 rich=True,
@@ -1025,6 +1114,10 @@ class Pilot:
             else:
                 await send("当前无任务", "发送「状态」查看。")
             return
+        return await self.submit(target, current, rows, cmd, write)
+
+    async def submit(self, target, current, rows, cmd, write):
+        send = self.send
         e = target[0]
         if target[1:].startswith("new"):
             p = Path(self.get("dir:" + target))
@@ -1038,6 +1131,22 @@ class Pilot:
             return await send("项目不可用", "请重新选择。")
         if cmd == "文件" or cmd.startswith("取件 "):
             return await self.files(p, target, cmd)
+        policy = self.access(target, p) if target == current else ""
+        if policy and e == "C":
+            try:
+                _, live = await aio.to_thread(desktop_history, sid, p)
+            except (EngineError, OSError, sqlite3.Error):
+                live = ""
+            if live != policy:
+                self.select(target, p, policy="")
+                return await send(
+                    "桌面权限已变化",
+                    "本条消息未发送。请核对桌面权限后重新接管。",
+                    [("重新接管（可写）", "通知进入 " + target), HOME_BUTTON],
+                )
+        if policy:
+            write = True
+            cmd = cmd.removeprefix("修改 ")
         if target in self.jobs or any(
             j["cwd"] == p and (write or j["write"]) for j in self.jobs.values()
         ):
@@ -1046,12 +1155,11 @@ class Pilot:
         if e == "A" and sid:
             try:
                 check_claude_available(sid)
-            except EngineError as exc:
-                return await send(
-                    label + " · 未提交", str(exc), [HOME_BUTTON], target=target
+            except EngineError:
+                return await self.offer_release(
+                    target, p, rows[target][2], cmd.removeprefix("修改 ")
                 )
-        writable = target == current and self.get("writable") == target
-        if not write and (writable or cmd.startswith("修改 ")):
+        if not write and cmd.startswith("修改 "):
             task = cmd.removeprefix("修改 ")
             if len(cmd) > 900:
                 return await send(label, "写入申请最多 900 字，请精简后重试。")
@@ -1068,14 +1176,17 @@ class Pilot:
             )
         if target == current:
             self.put("focus", target)
-            if writable:
+            if policy:
                 self.put("writable", target)
+                self.put("takeover", policy)
         jid = secrets.token_hex(5)
         mid = await send(
             label,
             "已接收 · "
             + (
-                "本轮允许写入"
+                "已接管 · 可写"
+                if policy
+                else "本轮允许写入"
                 if write
                 else "默认只读，桌面接续另行确认"
                 if e == "C" and sid
@@ -1086,7 +1197,7 @@ class Pilot:
             [HOME_BUTTON, ("停止", "停止 " + jid)],
             target,
         )
-        self.start_job(target, e, sid, p, cmd, write, label, jid, mid)
+        self.start_job(target, e, sid, p, cmd, write, label, jid, mid, takeover=policy)
 
     async def restore_progress(self):
         # Only re-attach a reader. Never re-submit a prompt or restore an approval.
@@ -1122,13 +1233,27 @@ class Pilot:
                 resume=(rows[key][3], data),
             )
 
-    def start_job(self, target, e, sid, p, cmd, write, label, jid, mid="", resume=None):
+    def start_job(
+        self,
+        target,
+        e,
+        sid,
+        p,
+        cmd,
+        write,
+        label,
+        jid,
+        mid="",
+        resume=None,
+        takeover="",
+    ):
         job = self.jobs[target] = dict(
             mid=mid,
             id=jid,
             cwd=p,
             label=label,
             stage="思考中",
+            takeover=takeover,
             start=time.time(),
             write=write,
         )
@@ -1163,6 +1288,14 @@ class Pilot:
         job["relay"] = lambda value: self.put("relay:" + value, "1", 86400)
         job["remember"] = remember
         job["reserve"] = reserve
+        if e == "C" and sid and target == self.get("focus") and not takeover:
+
+            def accept_takeover(policy):
+                if self.get("focus") != target or self.get("dir:" + target) != str(p):
+                    raise EngineError("当前会话已切换，未提交到桌面。")
+                self.select(target, p, policy=policy)
+
+            job["accept_takeover"] = accept_takeover
 
         async def ask(question):
             async with job["card_lock"]:
@@ -1269,9 +1402,7 @@ class Pilot:
             else:
                 dest, body = await run(e, sid, p, cmd, write, job)
             if self.get("focus") == key:
-                self.select(
-                    dest, p, writable=self.get("writable") == key and dest == key
-                )
+                self.select(dest, p)
             if key != dest:
                 self.put("alias:" + key, dest, 86400)
             self.put("label:" + dest, job["label"], 86400)

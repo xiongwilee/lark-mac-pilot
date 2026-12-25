@@ -66,7 +66,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await self.bot.event(event)
         self.bot.send.assert_awaited_once()
 
-    async def test_notifications_keep_focus_until_click_then_request_write(self):
+    async def test_notifications_keep_focus_until_click_then_stay_writable(self):
         for k in ("C1", "A1"):
             self.bot.select("Cprevious", pilot.TEST)
             self.bot.put("latest:chat", "previous")
@@ -93,13 +93,18 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await self.bot.dispatch(cmd, origin="notification")
                 self.assertEqual(self.bot.get("focus"), k)
                 await self.bot.dispatch("更新文档")
-                run.assert_not_called()
-                await self.bot.dispatch("批准 " + next(iter(self.bot.pending)))
+                self.assertFalse(self.bot.pending)
                 await self.bot.jobs[k]["task"]
                 self.assertEqual(
                     run.await_args.args[:5], (k[0], "1", pilot.TEST, "更新文档", True)
                 )
                 self.assertEqual(self.bot.get("writable"), k)
+                await self.bot.dispatch("进入会话 " + k)
+                await self.bot.dispatch("继续修改")
+                await self.bot.jobs[k]["task"]
+                self.assertEqual(run.await_count, 2)
+                self.assertTrue(run.await_args.args[4])
+                self.assertTrue(run.await_args.args[5]["takeover"])
                 self.bot.select("Cprevious", pilot.TEST)
                 self.assertFalse(self.bot.get("writable"))
 
@@ -131,6 +136,86 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.bot.send.assert_not_called()
         await self.bot.dispatch(pilot.shortcut("/notify off"))
         self.assertFalse(self.bot.alerts_enabled())
+
+    async def test_claude_release_and_send_once(self):
+        key = "Atest"
+        file = pilot.TEST / "test.jsonl"
+        file.touch()
+        self.bot.select(key, pilot.TEST)
+        with (
+            patch.object(
+                pilot, "catalog", return_value={key: (1, pilot.TEST, "Title", file)}
+            ),
+            patch.object(
+                pilot,
+                "check_claude_available",
+                side_effect=[pilot.EngineError("busy"), None, None],
+            ),
+            patch.object(pilot, "idle_desktop_session", return_value=(123, "start", 1)),
+            patch.object(pilot, "release_claude", new_callable=AsyncMock) as release,
+            patch.object(
+                pilot, "run", new_callable=AsyncMock, return_value=(key, "ok")
+            ) as run,
+        ):
+            await self.bot.dispatch("更新文档")
+            cmd = dict(self.bot.send.await_args.args[2])["释放并发送"]
+            release.assert_not_called()
+            run.assert_not_called()
+            await self.bot.dispatch(cmd, origin="card")
+            await self.bot.jobs[key]["task"]
+            await self.bot.dispatch(cmd, origin="card")
+            release.assert_awaited_once_with("test", pilot.TEST, (123, "start", 1))
+            run.assert_awaited_once()
+            self.assertEqual(
+                run.await_args.args[:5], ("A", "test", pilot.TEST, "更新文档", True)
+            )
+
+    async def test_claude_release_refuses_changed_worker(self):
+        import engines
+
+        with (
+            patch.object(
+                engines, "idle_desktop_session", return_value=(123, "start", 2)
+            ),
+            patch.object(engines.os, "kill") as kill,
+        ):
+            with self.assertRaises(engines.EngineError):
+                await engines.release_claude("test", pilot.TEST, (123, "start", 1))
+            kill.assert_not_called()
+
+    async def test_desktop_takeover_confirms_once(self):
+        import engines
+
+        log = pilot.TEST / "test.jsonl"
+        log.touch()
+        job = dict(ask=AsyncMock(return_value=["接管并继续（可写）"]))
+        policies = []
+        job["accept_takeover"] = policies.append
+        with (
+            patch.object(
+                engines, "desktop_history", return_value=(log, "项目可写")
+            ) as history,
+            patch.object(
+                engines,
+                "queue_rpc",
+                new_callable=AsyncMock,
+                return_value={"queuedSubmission": {"id": "q"}},
+            ) as queue,
+            patch.object(
+                engines,
+                "desktop_result",
+                new_callable=AsyncMock,
+                return_value=("orig", "done"),
+            ),
+        ):
+            for prompt in ("first", "second"):
+                await engines.desktop_turn(None, "orig", pilot.TEST, prompt, job)
+            job["ask"].assert_awaited_once()
+            self.assertEqual(policies, ["项目可写"])
+            history.return_value = (log, "完整访问")
+            with self.assertRaises(engines.EngineError):
+                await engines.desktop_turn(None, "orig", pilot.TEST, "third", job)
+            self.assertEqual(queue.await_count, 2)
 
     async def test_write(self):
         with (

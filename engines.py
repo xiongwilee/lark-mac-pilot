@@ -6,6 +6,8 @@ import os
 import re
 import signal
 import sqlite3
+import subprocess
+import time
 import tomllib
 import uuid
 from contextlib import closing
@@ -248,22 +250,39 @@ async def desktop_turn(proc, sid, cwd, prompt, job):
     path, policy = await aio.to_thread(desktop_history, sid, cwd)
     if job.get("write") and policy not in ("项目可写", "完整访问"):
         raise EngineError("原会话的写入权限未确认，未向桌面提交。")
-    choice = await job["ask"](
-        dict(
-            buttonsOnly=True,
-            question=f"在桌面 Codex 原会话继续？上次权限为「{policy}」。实际沿用桌面设置，可能写入文件、联网或使用插件。已有任务时会排队。\n\n{prompt[:300]}",
-            options=[
+    if job.get("takeover") and job["takeover"] != policy:
+        raise EngineError("桌面权限已变化，未提交。请重新接管。")
+    persist = False
+    if not job.get("takeover"):
+        options = [
+            dict(
+                label="确认在原会话执行",
+                description="仅本轮。桌面授权弹窗和中止执行需在桌面处理。",
+            )
+        ]
+        if policy in ("项目可写", "完整访问") and job.get("accept_takeover"):
+            options.insert(
+                0,
                 dict(
-                    label="确认在原会话执行",
-                    description="仅本轮。桌面授权弹窗和中止执行需在桌面处理。",
-                )
-            ],
+                    label="接管并继续（可写）",
+                    description="本会话后续直接执行，切换、退出或闲置 30 分钟结束接管。",
+                ),
+            )
+        choice = await job["ask"](
+            dict(
+                buttonsOnly=True,
+                question=f"在桌面 Codex 原会话继续？上次权限为「{policy}」。实际沿用桌面设置，可能写入文件、联网或使用插件。已有任务时会排队。\n\n{prompt[:300]}",
+                options=options,
+            )
         )
-    )
-    if choice != ["确认在原会话执行"]:
-        raise EngineError("未提交到桌面。")
+        persist = len(options) > 1 and choice == ["接管并继续（可写）"]
+        if not persist and choice != ["确认在原会话执行"]:
+            raise EngineError("未提交到桌面。")
     if job.get("reserve"):
         job["reserve"]()
+    if persist:
+        job["accept_takeover"](policy)
+        job["takeover"] = policy
     client_id = str(uuid.uuid4())
     if job.get("relay"):
         job["relay"](client_id)
@@ -469,15 +488,112 @@ async def open_claude_desktop(sid, cwd):
             break
         await aio.sleep(0.25)
     raise EngineError(
-        "未确认桌面接管，请检查 Mac 上的 Claude。在 Code 页可用 /resume 选择原会话。"
+        "未确认桌面接管。若旧标签已断开，请从侧栏重新打开原会话，或在 Code 页用 /resume 选择原会话。"
     )
+
+
+def idle_desktop_session(sid, cwd):
+    """Check a single macOS Claude Desktop worker, including PID reuse."""
+    matches = []
+    for file in (Path.home() / ".claude/sessions").glob("[0-9]*.json"):
+        if not file.stem.isdecimal() or file.is_symlink():
+            continue
+        try:
+            item = json.loads(file.read_bytes())
+            if item.get("sessionId") != sid:
+                continue
+            pid = int(file.stem)
+            if pid <= 1 or item.get("pid") != pid:
+                raise EngineError("Claude 进程信息不一致，未释放。")
+            os.kill(pid, 0)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (ValueError, AttributeError, OSError) as error:
+            raise EngineError("无法验证 Claude 的占用状态。") from error
+        matches.append(item)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise EngineError("有多个进程占用此会话，未释放。")
+    item = matches[0]
+    if (
+        item.get("entrypoint") != "claude-desktop"
+        or item.get("kind") != "interactive"
+        or item.get("cwd") != str(cwd)
+        or item.get("pidDomain") != "darwin"
+    ):
+        raise EngineError("占用进程不是该项目的 Claude 桌面会话，未释放。")
+    stamp = item.get("statusUpdatedAt")
+    if (
+        item.get("status") != "idle"
+        or not isinstance(stamp, int)
+        or time.time() * 1000 - stamp < 3000
+    ):
+        raise EngineError("Claude 还在执行、等待选择或刚结束。请等会话空闲后重试。")
+    pid = item["pid"]
+    try:
+        info = (
+            subprocess.check_output(
+                ["/bin/ps", "-p", str(pid), "-o", "uid=,ppid=,lstart=,comm="],
+                env={"TZ": "UTC", "LC_ALL": "C"},
+                text=True,
+                timeout=2,
+            )
+            .strip()
+            .split(None, 7)
+        )
+        parent = subprocess.check_output(
+            ["/bin/ps", "-p", info[1], "-o", "comm="], text=True, timeout=2
+        ).strip()
+        root = Path.home() / "Library/Application Support/Claude/claude-code-fixed"
+        binary = Path(info[7])
+        if (
+            info[0] != str(os.getuid())
+            or " ".join(info[2:7]) != " ".join(item["procStart"].split())
+            or not binary.is_relative_to(root)
+            or binary.parts[-4:] != ("claude.app", "Contents", "MacOS", "claude")
+            or parent != "/Applications/Claude.app/Contents/Helpers/disclaimer"
+        ):
+            raise EngineError("无法核实 Claude 桌面进程身份，未释放。")
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        IndexError,
+        KeyError,
+        AttributeError,
+    ) as error:
+        raise EngineError("无法核实 Claude 桌面进程身份，未释放。") from error
+    return pid, item["procStart"], stamp
+
+
+async def release_claude(sid, cwd, expected):
+    worker = await aio.to_thread(idle_desktop_session, sid, cwd)
+    if worker is None:
+        return
+    if worker != expected:
+        raise EngineError("会话已发生变化，请重新检查。")
+    await aio.sleep(0.4)
+    if await aio.to_thread(idle_desktop_session, sid, cwd) != worker:
+        raise EngineError("桌面会话状态已变化，未释放。")
+    try:
+        os.kill(worker[0], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    for _ in range(20):
+        await aio.sleep(0.3)
+        if not claude_owner(sid):
+            await aio.sleep(1)
+            if not claude_owner(sid):
+                return
+            break
+    raise EngineError("桌面仍在占用原会话，未强制停止，也未发送任务。")
 
 
 def check_claude_available(sid):
     owner = claude_owner(sid)
     if owner:
         raise EngineError(
-            f"Claude {owner}仍占用原会话，本条未发送。请先关闭该会话标签或退出对应进程（不要删除会话），再从 Lark 重发。"
+            f"Claude {owner}仍占用原会话，本条未发送。请在会话卡片点「接管此会话（可写）」检查能否自动释放。"
         )
 
 
