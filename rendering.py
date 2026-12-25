@@ -188,7 +188,7 @@ def rich_card(title, body, codes, *, markdown=True, groups=(), footer=""):
             )
             for width in widths:
                 row = columns[offset : offset + width]
-                if width == 3 and heading == "Agent 切换":
+                if width == 3:
                     for column, weight in zip(row, (5, 3, 2)):
                         column["weight"] = weight
                         column["elements"][0]["padding"] = "6px 4px 6px 4px"

@@ -51,6 +51,31 @@ def waiting(home):
             continue
 
 
+def questions(data):
+    """Only forward visible prompts and labels, never arbitrary tool arguments."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return ""
+    lines = []
+    if not isinstance(data, dict) or not isinstance(data.get("questions"), list):
+        return ""
+    for question in data["questions"]:
+        if not isinstance(question, dict) or question.get("isSecret"):
+            continue
+        title = question.get("question") or question.get("title")
+        if not isinstance(title, str):
+            continue
+        lines.append(title)
+        for option in question.get("options") or []:
+            if isinstance(option, dict):
+                option = option.get("label")
+            if isinstance(option, str):
+                lines.append("- " + option)
+    return "\n".join(lines)
+
+
 class DesktopAlerts:
     def __init__(self, home):
         self.home = home
@@ -59,9 +84,11 @@ class DesktopAlerts:
         self.clients = {}
         self.started = time.time()
         self.waits = {}
+        self.answers = {}
+        self.prompts = {}
 
     def record(self, key, row):
-        """Yield (session, event id, status, local submission identifiers)."""
+        """Yield (session, event id, status, local submission identifiers, visible text)."""
         if datetime.fromisoformat(row["timestamp"]).timestamp() < self.started:
             return
         if key.startswith("A"):
@@ -75,8 +102,27 @@ class DesktopAlerts:
             ):
                 return
             message = row["message"]
+            blocks = message.get("content", [])
+            if isinstance(blocks, str):
+                blocks = [{"type": "text", "text": blocks}]
+            mid = message.get("id") or row["uuid"]
+            old, parts = self.answers.get(key, (None, []))
+            if mid != old:
+                parts = []
+                self.prompts.pop(key, None)
+            for block in blocks:
+                if block.get("type") == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif (
+                    block.get("type") == "tool_use"
+                    and block.get("name") == "AskUserQuestion"
+                ):
+                    self.prompts[key] = questions(block.get("input"))
+            self.answers[key] = (mid, parts)
             if message.get("stop_reason") == "end_turn":
-                yield key, message.get("id") or row["uuid"], "已完成", ()
+                self.answers.pop(key, None)
+                self.prompts.pop(key, None)
+                yield key, mid, "已完成", (), "\n\n".join(parts)
             return
         p = row.get("payload") or {}
         if p.get("thread_id", key[1:]) != key[1:]:
@@ -91,9 +137,26 @@ class DesktopAlerts:
                 self.turns[key] = turn
                 if item.get("client_id"):
                     self.clients.setdefault((key, turn), set()).add(item["client_id"])
+            elif (
+                kind == "item_completed"
+                and item.get("type") == "AgentMessage"
+                and item.get("phase") != "commentary"
+            ):
+                self.answers[key] = (
+                    turn,
+                    " ".join(b.get("text", "") for b in item.get("content", []))
+                    or item.get("text", ""),
+                )
             elif kind in ("task_complete", "turn_aborted") and turn:
+                last, text = self.answers.pop(key, (None, ""))
                 if kind == "task_complete" and p.get("root_turn_id", turn) == turn:
-                    yield key, turn, "已完成", self.identifiers(key, turn)
+                    yield (
+                        key,
+                        turn,
+                        "已完成",
+                        self.identifiers(key, turn),
+                        p.get("last_agent_message") or (text if last == turn else ""),
+                    )
                 self.clients.pop((key, turn), None)
                 if self.turns.get(key) == turn:
                     self.turns.pop(key, None)
@@ -102,7 +165,13 @@ class DesktopAlerts:
             and kind == "function_call"
             and p.get("name") in ("request_user_input", "request_user_input_async")
         ):
-            yield key, p["call_id"], "需要确认", self.identifiers(key, turn)
+            yield (
+                key,
+                p["call_id"],
+                "需要确认",
+                self.identifiers(key, turn),
+                questions(p.get("arguments")),
+            )
 
     def identifiers(self, key, turn):
         return (turn, *self.clients.get((key, turn), ()))
@@ -132,7 +201,7 @@ class DesktopAlerts:
                             for word in (
                                 b"event_msg",
                                 b"request_user_input",
-                                b"end_turn",
+                                b"claude-desktop",
                             )
                         ):
                             continue
@@ -157,6 +226,7 @@ class DesktopAlerts:
                             "permission-" + nonce,
                             "需要授权",
                             self.identifiers(key, turn),
+                            "",
                         )
                     )
                 marker.unlink()
@@ -165,7 +235,9 @@ class DesktopAlerts:
         current = dict(waiting(self.home))
         for key, stamp in current.items():
             if key in files and self.waits.get(key) != stamp:
-                events.append((key, str(stamp), "需要确认", ()))
+                events.append(
+                    (key, str(stamp), "需要确认", (), self.prompts.pop(key, ""))
+                )
         self.waits = current
         return events
 

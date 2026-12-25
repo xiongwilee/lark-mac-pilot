@@ -86,7 +86,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await self.bot.desktop_notice(k, "event", "已完成", ())
                 await self.bot.desktop_notice(k, "event", "已完成", ())
                 self.bot.send.assert_awaited_once()
-                self.assertNotIn("target", self.bot.send.await_args.kwargs)
+                self.assertFalse(self.bot.send.await_args.kwargs.get("target"))
                 self.assertEqual(self.bot.get("focus"), "Cprevious")
                 self.assertEqual(self.bot.get("latest:chat"), "previous")
                 cmd = self.bot.send.await_args.args[2][0][1]
@@ -256,7 +256,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.bot.send.await_args.kwargs["update"], "m")
             await self.bot.dispatch("切换到 Claude", origin="m")
             self.assertEqual(self.bot.get("focus"), before)
-            self.assertIn(("当前 Claude", ""), self.bot.send.await_args.args[2])
+            self.assertIn("当前 · Claude", self.bot.send.await_args.args[1])
             self.assertTrue(
                 pilot.card("a", "b", [("当前 Claude", "")])["elements"][1]["actions"][
                     0
@@ -606,7 +606,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await self.bot.dispatch(detail["继续对话"])
             self.assertEqual(self.bot.get("focus"), "C10")
             await self.bot.dispatch("工作台")
-            self.assertIn(("当前 Codex", ""), self.bot.send.await_args.args[2])
+            self.assertIn("当前 · Codex", self.bot.send.await_args.args[1])
 
     def test_left_aligned_options(self):
         from rendering import rich_card
@@ -648,8 +648,10 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     )
                 await self.bot.dispatch("打开工作台")
                 labels = dict(self.bot.send.await_args.args[2])
-                self.assertIn("当前 " + pilot.ENG[engine], labels)
-                self.assertIn("切换到 " + pilot.ENG[other], labels)
+                self.assertIn(
+                    "当前 · " + pilot.ENG[engine], self.bot.send.await_args.args[1]
+                )
+                self.assertNotIn("切换到 " + pilot.ENG[other], labels)
                 self.assertNotIn("Claude Code", str(labels))
             self.bot.select("C1", pilot.TEST)
             await self.bot.dispatch("查看 1")
@@ -686,20 +688,82 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             )
             el = data["body"]["elements"]
             rows = [i for i, e in enumerate(el) if e["tag"] == "column_set"]
-            self.assertEqual([len(el[i]["columns"]) for i in rows], [2, 3, 2, 2])
+            self.assertEqual([len(el[i]["columns"]) for i in rows], [3, 3, 2, 2])
             self.assertEqual(
                 [e["content"] for e in el if e["tag"] == "markdown"],
-                ["**Agent 切换**", "**截图**", "**任务与测试**"],
+                ["**Codex**", "**Claude**", "**截图**", "**任务与测试**"],
             )
-            self.assertEqual(rows[1], rows[0] + 1)
-            for i in rows[1:]:
+            for i in rows:
                 self.assertEqual(el[i + 1]["tag"], "hr")
             controls = [col["elements"][0] for i in rows for col in el[i]["columns"]]
             self.assertEqual(
                 [c["behaviors"][0]["value"]["pilot"] for c in controls],
                 [cmd for _, cmd in buttons],
             )
-            self.assertEqual(sum(c["disabled"] for c in controls), 1)
+            self.assertEqual(sum(c["disabled"] for c in controls), 0)
+
+    async def test_board_project_pagination_preserves_section_and_focus(self):
+        paths = [pilot.BASE / f"folder {i}" for i in range(11)]
+        rows = {f"A{i}": (100 - i, paths[-1], "title", None) for i in range(11)}
+        rows["C1"] = (80, paths[-1], "other", None)
+        self.bot.select("C1", paths[-1], policy="项目可写")
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "projects", return_value={p: p.name for p in paths}),
+        ):
+
+            async def click(label):
+                await self.bot.dispatch(dict(self.bot.send.await_args.args[2])[label])
+
+            await self.bot.dispatch("工作台")
+            buttons = self.bot.send.await_args.args[2]
+            await self.bot.dispatch(
+                next(cmd for _, cmd in buttons if cmd == "浏览 A 项目")
+            )
+            await click("下一页")
+            await self.bot.dispatch(self.bot.send.await_args.args[2][0][1])
+            self.assertIn("Claude · 共 11 个会话", self.bot.send.await_args.args[1])
+            await click("下一页")
+            self.assertIn(
+                "新建 Claude",
+                dict(self.bot.send.await_args.args[2])["在项目中新建会话"],
+            )
+            await click("返回项目")
+            self.assertIn("Claude", self.bot.send.await_args.args[1])
+            self.assertEqual(self.bot.access("C1", paths[-1]), "项目可写")
+
+    async def test_long_desktop_notice(self):
+        self.bot.set_alerts(True)
+        self.bot.select("C1", pilot.TEST)
+        self.bot.put("latest:chat", "old")
+        self.bot.send.return_value = "notice"
+        with patch.object(
+            pilot, "catalog", return_value={"A1": (1, pilot.TEST, "测试", None)}
+        ):
+            await self.bot.desktop_notice(
+                "A1",
+                "event",
+                "已完成",
+                (),
+                "**开头**\npassword=secret123\n" + "很长" * 1800 + "结尾",
+            )
+        args, kw = self.bot.send.await_args
+        self.assertIn("**开头**", args[1])
+        self.assertNotIn("secret123", args[1])
+        self.assertTrue(kw["rich"])
+        pages = [args[1]]
+        while "下一页" in dict(args[2]):
+            self.assertLess(len(pages), 5)
+            await self.bot.dispatch(dict(args[2])["下一页"], origin="notice")
+            args, kw = self.bot.send.await_args
+            pages.append(args[1])
+        self.assertEqual(sum(page.count("很长") for page in pages), 1800)
+        self.assertIn("结尾", args[1])
+        self.assertEqual(kw["update"], "notice")
+        self.assertFalse(kw["target"])
+        self.assertIn("通知进入 A1", dict(args[2]).values())
+        self.assertEqual(self.bot.get("focus"), "C1")
+        self.assertEqual(self.bot.get("latest:chat"), "old")
 
     async def test_project_tree(self):
         paths = [pilot.ROOT / f"Example {i:02}" for i in range(12)]
@@ -753,9 +817,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             bot.send = AsyncMock()
             await bot.dispatch("工作台", origin="old")
             _, body, buttons = bot.send.await_args.args
-            self.assertIn(("当前 Claude", ""), buttons)
+            self.assertIn("上次使用 · Claude", body)
             self.assertIn("进入会话 A1", dict(buttons).values())
-            self.assertNotIn("进入会话 C1", dict(buttons).values())
+            self.assertIn("进入会话 C1", dict(buttons).values())
             self.assertFalse(bot.get("focus"))
             await bot.dispatch("项目")
             self.assertIn("Claude", bot.send.await_args.args[1])
@@ -764,7 +828,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await bot.dispatch("切换到 Codex")
             await bot.dispatch("退出")
             await bot.dispatch("工作台")
-            self.assertIn(("当前 Codex", ""), bot.send.await_args.args[2])
+            self.assertIn("上次使用 · Codex", bot.send.await_args.args[1])
             self.assertFalse(bot.get("focus"))
 
     async def test_migrate_old_expired_agent(self):
@@ -774,7 +838,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         bot.send = AsyncMock()
         with patch.object(pilot, "catalog", return_value={}):
             await bot.dispatch("/")
-        self.assertIn(("当前 Codex", ""), bot.send.await_args.args[2])
+        self.assertIn("上次使用 · Codex", bot.send.await_args.args[1])
         self.assertFalse(bot.get("focus"))
 
     async def test_board_recent_direct_entry(self):
@@ -793,47 +857,50 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             for cmd, agent in [("工作台", "C"), ("切换到 Claude", "A")]:
                 await self.bot.dispatch(cmd)
                 (title, body, buttons), kw = self.bot.send.await_args
-                self.assertEqual(
-                    [c for _, c in buttons[2:7]],
-                    [f"进入会话 {agent}{i}" for i in range(5)],
-                )
+                self.assertTrue(self.bot.get("focus").startswith(agent))
                 data = pilot.rendering.rich_card(
                     title, body, buttons, groups=kw["groups"]
                 )
-                rows_ui = [
-                    el["columns"]
-                    for el in data["body"]["elements"]
-                    if el["tag"] == "column_set"
-                ]
-                self.assertEqual(
-                    [len(row) for row in rows_ui], [2, 1, 1, 1, 1, 1, 3, 2, 2]
-                )
                 elements = data["body"]["elements"]
-                self.assertNotIn("最近会话", str(elements))
-                self.assertEqual([e["tag"] for e in elements[3:10]], ["column_set"] * 7)
-                self.assertEqual(elements[10]["tag"], "hr")
-                self.assertEqual([col["weight"] for col in rows_ui[6]], [5, 3, 2])
-                self.assertEqual(elements[9]["flex_mode"], "none")
-                self.assertNotIn("会话与项目", str(elements))
-                self.assertEqual(
-                    buttons[7:10],
-                    [
-                        ("新建会话（项目无关）", "新建会话"),
-                        ("查看项目列表", "项目"),
-                        ("刷新", "状态"),
-                    ],
-                )
-                for row in rows_ui[1:6]:
-                    btn = row[0]["elements"][0]
-                    self.assertEqual(btn["border_color"], "grey")
-                    self.assertIn("无项目 ·", btn["elements"][1]["text"]["content"])
-            await self.bot.dispatch(buttons[3][1])
+                self.assertNotIn("Agent 切换", str(elements))
+                for idx, code in enumerate("CA"):
+                    block = buttons[idx * 6 : idx * 6 + 6]
+                    self.assertEqual(
+                        [c for _, c in block[:3]],
+                        [f"进入会话 {code}{i}" for i in range(3)],
+                    )
+                    self.assertEqual(
+                        block[3:],
+                        [
+                            (
+                                "新建会话（项目无关）",
+                                f"新建 {pilot.ENG[code]} --standalone",
+                            ),
+                            ("查看项目列表", f"浏览 {code} 项目"),
+                            ("刷新", "状态"),
+                        ],
+                    )
+                    heading = next(
+                        n
+                        for n, e in enumerate(elements)
+                        if e.get("content") == f"**{pilot.ENG[code]}**"
+                    )
+                    for el in elements[heading + 1 : heading + 4]:
+                        btn = el["columns"][0]["elements"][0]
+                        self.assertEqual(btn["border_color"], "grey")
+                        self.assertIn("无项目 ·", btn["elements"][1]["text"]["content"])
+                    self.assertEqual(
+                        [c["weight"] for c in elements[heading + 4]["columns"]],
+                        [5, 3, 2],
+                    )
+                    self.assertEqual(elements[heading + 5]["tag"], "hr")
+            await self.bot.dispatch(buttons[7][1])
             self.assertEqual(self.bot.get("focus"), "A1")
             self.assertIn("已进入会话", self.bot.send.await_args.args[1])
             await self.bot.dispatch(dict(self.bot.send.await_args.args[2])["更早消息"])
             self.assertIn(("返回工作台", "工作台"), self.bot.send.await_args.args[2])
             await self.bot.dispatch("状态")
-            self.assertIn("当前会话 · 无项目", self.bot.send.await_args.args[2][3][0])
+            self.assertIn("当前会话 · 无项目", self.bot.send.await_args.args[2][7][0])
 
     async def test_sidebar_exact_routes_and_removal(self):
         first = pilot.BASE / "deep" / "folder" / "same"
@@ -1075,7 +1142,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_board_wording(self):
         await self.bot.dispatch("工作台")
         buttons = dict(self.bot.send.await_args.args[2])
-        self.assertEqual(buttons["查看项目列表"], "项目")
+        self.assertEqual(
+            [
+                cmd
+                for name, cmd in self.bot.send.await_args.args[2]
+                if name == "查看项目列表"
+            ],
+            ["浏览 C 项目", "浏览 A 项目"],
+        )
         self.assertEqual(buttons["选择窗口截图"], "选择画面")
 
     async def test_progress_edits_then_one_final_message(self):
@@ -1412,8 +1486,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 previous = agent + "existing"
                 self.bot.select(previous, root)
                 await self.bot.dispatch(menu)
-                action = dict(self.bot.send.await_args.args[2])["新建会话（项目无关）"]
-                self.assertEqual(action, pilot.shortcut("/new"))
+                actions = [
+                    cmd
+                    for name, cmd in self.bot.send.await_args.args[2]
+                    if name == "新建会话（项目无关）"
+                ]
+                if menu == "工作台":
+                    action = actions["CA".index(agent)]
+                    self.bot.select(("C" if agent == "A" else "A") + "other", root)
+                else:
+                    action = actions[0]
+                    self.assertEqual(action, pilot.shortcut("/new"))
                 await self.bot.dispatch(action)
                 key = self.bot.get("focus")
                 self.assertTrue(key.startswith(agent + "new"))
@@ -1426,7 +1509,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 seen.add(path)
 
     async def test_standalone_entry_without_agent(self):
-        await self.bot.dispatch("工作台")
+        await self.bot.dispatch("快捷指令")
         await self.bot.dispatch(
             dict(self.bot.send.await_args.args[2])["新建会话（项目无关）"]
         )

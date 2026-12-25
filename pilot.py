@@ -351,7 +351,11 @@ class Pilot:
                 )
                 for (_, code), (_, cmd) in zip(codes, buttons):
                     if code and code != "home":
-                        self.put(update + ":" + code, cmd)
+                        self.put(
+                            update + ":" + code,
+                            cmd,
+                            86400 if cmd.startswith("通知进入 ") else 1800,
+                        )
                 if target:
                     self.put(update, target, 86400)
                 if title == "Mac Pilot 3 · Mac mini 在线":
@@ -522,7 +526,7 @@ class Pilot:
     def set_alerts(self, enabled):
         self.put("alerts:" + self.owner, "on" if enabled else "off", float("inf"))
 
-    async def desktop_notice(self, key, event, status, identifiers):
+    async def desktop_notice(self, key, event, status, identifiers, content=""):
         marker = f"notice:{key}:{event}"
         if (
             not self.alerts_enabled()
@@ -535,14 +539,19 @@ class Pilot:
             return
         _, path, title, _ = row
         label = ENG[key[0]] + " · " + safe(context_name(path))
-        body = label + "\n" + safe(" ".join(title.split()))[:100]
-        if status in ("需要确认", "需要授权"):
-            body += "\n请在桌面处理原来的提问或授权，进入会话不会自动批准。"
-        body += "\n\n不点击则保留当前对话。接管后持续可写，Codex 原会话沿用桌面权限。"
-        # Do not bind replies, change focus, or overwrite /last.
-        await self.send(
-            "桌面任务 · " + status, body, [("接管此会话（可写）", "通知进入 " + key)]
+        heading = (
+            rendering.inline(label)[:140]
+            + "\n"
+            + rendering.inline(safe(" ".join(title.split())))[:100]
         )
+        body = safe(content) if isinstance(content, str) else ""
+        if status == "已完成" and not body.strip():
+            body = "本轮未记录可显示的回复。"
+        if status in ("需要确认", "需要授权"):
+            body += "\n\n请在桌面处理提问或授权。接管不会自动批准。"
+        # Page the reply independently so a long first paragraph cannot push all text off page one.
+        parts = [heading + "\n\n---\n\n" + part for part in rendering.pages(body, 3000)]
+        await self.show_result("", "桌面任务 · " + status, parts, key, notice=True)
         self.put(marker, "1", 86400)
 
     async def dispatch(self, cmd, reply="", origin=""):
@@ -561,7 +570,7 @@ class Pilot:
             enabled = self.alerts_enabled()
             return await send(
                 "桌面通知 · " + ("已开启" if enabled else "已关闭"),
-                "接收 Codex 和 Claude 桌面任务完成、需要确认的提醒。仅点击进入才会切换会话。",
+                "接收桌面任务的完整回复和待确认问题。仅点击接管才切换会话，接管后持续可写。",
                 [
                     ("关闭桌面通知", "关闭桌面通知")
                     if enabled
@@ -594,8 +603,10 @@ class Pilot:
         if origin and cmd.startswith("结果页 "):
             result = self.results.get(origin)
             if result and result[0] > time.monotonic():
-                _, title, parts, dest = result
-                await self.show_result(origin, title, parts, dest, int(cmd.split()[1]))
+                _, title, parts, dest, notice = result
+                await self.show_result(
+                    origin, title, parts, dest, int(cmd.split()[1]), notice=notice
+                )
             else:
                 await send(
                     "结果页已过期",
@@ -723,19 +734,20 @@ class Pilot:
                 info.append(
                     f"{j['label']} · {j['stage']} · {int(time.time() - j['start'])} 秒"
                 )
-            recent = []
-            if agent:
-                if current:
-                    info.insert(0, "当前 · " + self.get("label:" + current))
-                else:
-                    info.insert(0, f"当前 · {ENG[agent]} · 请选择或新建会话。")
-                try:
-                    records = await aio.to_thread(catalog)
-                except (OSError, sqlite3.Error, ValueError):
-                    records = {}
-                    info.append("会话暂时无法读取，请刷新。")
+            if current:
+                info.insert(0, "当前 · " + self.get("label:" + current))
+            elif agent:
+                info.insert(0, f"上次使用 · {ENG[agent]} · 请选择或新建会话。")
+            try:
+                records = await aio.to_thread(catalog)
+            except (OSError, sqlite3.Error, ValueError):
+                records = {}
+                info.append("会话暂时无法读取，请刷新。")
+            sections = []
+            for code, name in ENG.items():
+                recent = []
                 for key, (ts, path, title, _) in records.items():
-                    if key[0] != agent:
+                    if key[0] != code:
                         continue
                     title = safe(" ".join(title.split())) or "未命名会话"
                     short = title[:32] + "…" if len(title) > 32 else title
@@ -744,25 +756,17 @@ class Pilot:
                     if key == current:
                         detail = "当前会话 · " + detail
                         info.insert(1, "会话 · " + short)
-                    if len(recent) < 5:
-                        recent.append((f"{short}\n{detail}", f"进入会话 {key}"))
-            else:
-                info.insert(0, "选择项目，或切换 Agent 开始无项目会话。")
-            agents = [
-                (f"当前 {name}", "")
-                if agent == code
-                else (f"切换到 {name}", f"切换到 {name}")
-                for code, name in ENG.items()
-            ]
-            sections = [
-                (
-                    "Agent 切换",
+                    if len(recent) < 3:
+                        recent.append([(f"{short}\n{detail}", f"进入会话 {key}")])
+                recent.append(
                     [
-                        agents,
-                        *[[button] for button in recent],
-                        [NEW_CHAT_BUTTON, ("查看项目列表", "项目"), ("刷新", "状态")],
-                    ],
-                ),
+                        (NEW_CHAT_BUTTON[0], f"新建 {name} --standalone"),
+                        ("查看项目列表", f"浏览 {code} 项目"),
+                        ("刷新", "状态"),
+                    ]
+                )
+                sections.append((name, recent))
+            sections += [
                 ("截图", [[("全屏截图", "全屏截图"), ("选择窗口截图", "选择画面")]]),
                 (
                     "任务与测试",
@@ -800,6 +804,11 @@ class Pilot:
             self.transfers.clear()
             self.pending.clear()
             return await send("Mac Pilot", "已退出，运行中的任务会继续。")
+        # Keep the originating section through pagination without changing focus.
+        prefix = ""
+        if cmd.startswith(("浏览 A 项目", "浏览 C 项目")):
+            _, agent, cmd = cmd.split(" ", 2)
+            prefix = f"浏览 {agent} "
         if cmd == "按项目查看" or cmd == "项目" or cmd.startswith("项目 "):
             engine = agent
             paths, counts = await aio.to_thread(
@@ -814,12 +823,15 @@ class Pilot:
                 if sum(other == label for _, other in paths) > 1:
                     label = f"{label} · {p.parent}"
                 buttons.append(
-                    (f"▸ {safe(label)} · {counts[p]} 个会话", f"项目会话 {n} 0 {p}")
+                    (
+                        f"▸ {safe(label)} · {counts[p]} 个会话",
+                        f"{prefix}项目会话 {n} 0 {p}",
+                    )
                 )
             if n:
-                buttons.append(("上一页", f"项目 {n - size}"))
+                buttons.append(("上一页", f"{prefix}项目 {n - size}"))
             if n + size < len(paths):
-                buttons.append(("下一页", f"项目 {n + size}"))
+                buttons.append(("下一页", f"{prefix}项目 {n + size}"))
             buttons.append(("工作台", "工作台"))
             return await send(
                 f"选择项目 · {n // size + 1}/{total}",
@@ -875,7 +887,7 @@ class Pilot:
 
             def page(index):
                 if project:
-                    return f"项目会话 {parent} {index} {project}"
+                    return f"{prefix}项目会话 {parent} {index} {project}"
                 return f"列表 {index} {q}"
 
             self.put("return:" + back, page(start))
@@ -897,7 +909,7 @@ class Pilot:
                     buttons.append(new_button(engine, project))
                 else:
                     buttons.append(("在项目中新建会话", f"选择 {project}"))
-                buttons.append(("返回项目", f"项目 {parent}"))
+                buttons.append(("返回项目", f"{prefix}项目 {parent}"))
                 return await send(
                     f"项目会话 · {project.name} · {start // size + 1}/{total}",
                     f"{scope} · 共 {len(keys)} 个会话。"
@@ -912,7 +924,7 @@ class Pilot:
                 f"{heading} · {start // size + 1}/{total}",
                 f"**{scope}** · 共 {len(keys)} 个会话，点标题查看历史消息。"
                 if keys
-                else f"**{scope}** · 没有匹配记录。可在工作台切换 Agent。",
+                else f"**{scope}** · 没有匹配记录。可在工作台选择其他会话。",
                 buttons,
                 rich=True,
             )
@@ -1305,21 +1317,24 @@ class Pilot:
         job["ask"] = ask
         job["task"] = aio.create_task(self.work(target, e, sid, p, cmd, write, job))
 
-    async def show_result(self, mid, title, parts, dest, index=0):
+    async def show_result(self, mid, title, parts, dest, index=0, *, notice=False):
         buttons = []
         if len(parts) > 1:
             if index:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
-        buttons.extend(desktop_buttons(dest))
+        if notice:
+            buttons.append(("接管此会话（可写）", "通知进入 " + dest))
+        else:
+            buttons.extend(desktop_buttons(dest))
         buttons.append(HOME_BUTTON)
         suffix = f" · {index + 1}/{len(parts)}" if len(parts) > 1 else ""
         message = await self.send(
             title + suffix,
             parts[index],
             buttons,
-            target=dest,
+            target="" if notice else dest,
             rich=True,
             update=mid,
             edit_only=bool(mid),
@@ -1328,7 +1343,7 @@ class Pilot:
             now = time.monotonic()
             self.results = {k: v for k, v in self.results.items() if v[0] > now}
             expires = now + 1800
-            self.results[message] = (expires, title, parts, dest)
+            self.results[message] = (expires, title, parts, dest, notice)
 
             def expire():
                 if self.results.get(message, (None,))[0] == expires:

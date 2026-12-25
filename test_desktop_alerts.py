@@ -70,7 +70,7 @@ class DesktopEvents(unittest.TestCase):
                 )
             )
         )
-        self.assertEqual(self.watcher.poll(), [(key, "123", "需要确认", ())])
+        self.assertEqual(self.watcher.poll(), [(key, "123", "需要确认", (), "")])
         self.assertFalse(self.watcher.poll())
         flag.unlink()
         for source in ("sdk-cli", "claude-desktop"):
@@ -78,9 +78,45 @@ class DesktopEvents(unittest.TestCase):
                 "assistant",
                 entrypoint=source,
                 sessionId=self.sid,
-                message=dict(id="m", stop_reason="end_turn"),
+                message=dict(
+                    id="m",
+                    stop_reason="end_turn",
+                    content=[
+                        dict(type="thinking", thinking="private"),
+                        dict(type="text", text="正文"),
+                    ],
+                ),
             )
-        self.assertEqual(self.watcher.poll(), [(key, "m", "已完成", ())])
+        self.assertEqual(self.watcher.poll(), [(key, "m", "已完成", (), "正文")])
+
+    def test_codex_body_and_question(self):
+        self.append(
+            "response_item",
+            payload=dict(
+                type="function_call",
+                name="request_user_input",
+                call_id="q",
+                arguments=json.dumps(
+                    {
+                        "questions": [
+                            {"question": "请选择", "options": [{"label": "选项一"}]},
+                            {"isSecret": True, "question": "hidden"},
+                        ]
+                    }
+                ),
+            ),
+        )
+        self.append(
+            "event_msg",
+            payload=dict(
+                type="task_complete",
+                turn_id=self.turn,
+                last_agent_message="**最终回复**",
+            ),
+        )
+        question, done = self.watcher.poll()
+        self.assertEqual(question[4], "请选择\n- 选项一")
+        self.assertEqual(done[4], "**最终回复**")
 
     def test_permission_no_payload(self):
         folder = self.home / ".mac-pilot/permissions"
