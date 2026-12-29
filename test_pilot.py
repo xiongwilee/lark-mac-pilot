@@ -829,7 +829,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         job["takeover"] = ""
         self.assertFalse(await edit("ordinary.txt"))
 
-    async def test_claude_bash_only_for_live_takeover_and_explicit_approval(self):
+    async def test_claude_bash_automatic_only_for_live_takeover(self):
         import json
 
         import engines
@@ -848,28 +848,41 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             json.loads(args[args.index("--settings") + 1])["permissions"]["ask"],
             ["Bash"],
         )
-        data = dict(command="swift test")
-        job = dict(
-            takeover="Claude",
-            claude_access=lambda: True,
-            ask=AsyncMock(return_value=["允许一次"]),
-        )
-        self.assertTrue(await engines.approve_shell(job, data))
-        q = job["ask"].await_args.args[0]
-        self.assertIn("swift test", q["question"])
-        self.assertTrue(q["approval"] and q["shell"])
-        self.assertFalse(await engines.approve_shell(job, {"command": "x" * 1201}))
-        self.assertFalse(await engines.approve_shell(job, {"command": "bad\rhidden"}))
-        job["ask"].assert_awaited_once()
-        job["ask"].return_value = ["拒绝"]
-        self.assertFalse(await engines.approve_shell(job, data))
+        ask = AsyncMock()
+        job = dict(takeover="Claude", claude_access=lambda: True, ask=ask)
 
-        async def switch(q):
-            job["claude_access"] = lambda: False
-            return ["允许一次"]
+        async def events(proc):
+            for n, cmd in enumerate(
+                ("swift build", "swift test", "printf hello", "swift test")
+            ):
+                if n == 3:
+                    job["claude_access"] = lambda: False
+                yield dict(
+                    type="control_request",
+                    request_id=str(n),
+                    request=dict(
+                        subtype="can_use_tool",
+                        tool_name="Bash",
+                        input=dict(command=cmd),
+                    ),
+                )
+            yield dict(type="result", session_id="1", result="done")
 
-        job["ask"] = switch
-        self.assertFalse(await engines.approve_shell(job, data))
+        for write, policy in [(True, "Claude"), (False, "Claude"), (True, "")]:
+            job.update(takeover=policy, claude_access=lambda: True)
+            with (
+                patch.object(engines, "receive", events),
+                patch.object(engines, "put") as put,
+            ):
+                await engines.claude(None, "1", pilot.TEST, "build", write, job)
+                responses = [
+                    call.args[1]["response"]["response"]["behavior"]
+                    for call in put.await_args_list[1:]
+                ]
+                self.assertEqual(
+                    responses, ["allow" if write and policy else "deny"] * 3 + ["deny"]
+                )
+                ask.assert_not_called()
 
     async def test_claude_changed_id_stops(self):
         import engines

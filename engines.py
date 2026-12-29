@@ -40,6 +40,7 @@ def command(e, sid, write, *, takeover=False):
                 for name in settings.get(section, {}):
                     args += ["-c", f"{section}.{name}.enabled=false"]
         return args
+    # Route every Bash invocation through the host so a revoked takeover stops new commands.
     shell = bool(sid and write and takeover)
     return [
         "claude",
@@ -254,20 +255,6 @@ async def approve_edit(cwd, job, req):
     return await job["ask"](q) == ["允许一次"]
 
 
-async def approve_shell(job, data):
-    cmd = data.get("command", "")
-    if not active_takeover(job) or not isinstance(cmd, str) or not cmd.strip():
-        return False
-    if (
-        len(cmd) > 1200
-        or "```" in cmd
-        or any(not c.isprintable() and c != "\n" for c in cmd)
-    ):
-        return False
-    q = dict(question=f"命令行 · Bash\n```sh\n{cmd}\n```", approval=True, shell=True)
-    return await job["ask"](q) == ["允许一次"] and active_takeover(job)
-
-
 async def claude_stream(proc, sid, cwd, prompt, write, job):
     await put(
         proc,
@@ -307,13 +294,9 @@ async def claude_stream(proc, sid, cwd, prompt, write, job):
                 elif tool in ("Edit", "Write") and write:
                     if await approve_edit(cwd, job, req):
                         response = dict(behavior="allow", updatedInput=data)
-                elif tool == "Bash" and write and sid:
-                    if await approve_shell(job, data):
+                elif tool == "Bash" and write and sid and active_takeover(job):
+                    if isinstance(data.get("command"), str) and data["command"].strip():
                         response = dict(behavior="allow", updatedInput=data)
-                    else:
-                        response["message"] = (
-                            "Command not approved. Do not retry. If too long or sensitive, request a short, reviewable command."
-                        )
             await put(
                 proc,
                 dict(

@@ -627,7 +627,7 @@ class Pilot:
         self.transfers[token] = (now + 180, key, path, worker, task)
         body = (
             safe(title)[:100]
-            + "\n「只追问」保留桌面进程，仅根据近期对话回答。选择释放会停止这个空闲会话的进程并接管，桌面可能断开。按钮 3 分钟内有效。"
+            + "\n「只追问」保留桌面进程，仅根据近期对话回答。释放会停止该空闲进程并接管，桌面可能断开。接管后 Bash 免确认，可访问项目外文件和网络。按钮 3 分钟内有效。"
         )
         if task is not None:
             body += "\n\n刚才的消息：\n" + safe(task)[:300]
@@ -835,7 +835,7 @@ class Pilot:
             return await send(
                 "接管当前会话",
                 self.get("label:" + current)
-                + "\n接管后可持续写入。桌面 Codex 可能有完整文件、网络和插件权限。",
+                + "\n接管后可持续写入。Claude 可免确认执行 Bash，可能访问项目外文件和网络。桌面 Codex 可能有完整文件、网络和插件权限。",
                 [self.takeover_button(current, current=True), HOME_BUTTON],
             )
         if cmd in ("桌面通知", "开启桌面通知", "关闭桌面通知"):
@@ -1436,7 +1436,7 @@ class Pilot:
             return await send(
                 label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
                 (
-                    "已接管 · 项目内普通文件可直接修改，命令行和敏感文件仍需确认。切换、退出或闲置 30 分钟后结束接管。\n\n"
+                    "已接管 · 普通文件修改、编译、测试和 Bash 免确认。命令可能访问项目外文件和网络。切换、退出或闲置 30 分钟后结束接管。\n\n"
                     if active and self.access(k, p) == "Claude"
                     else "已接管 · 可写。直接发送任务，切换、退出或闲置 30 分钟后结束接管。\n\n"
                     if active and self.access(k, p)
@@ -1673,11 +1673,6 @@ class Pilot:
             job["claude_access"] = lambda: self.access(target, p) == "Claude"
 
         async def ask(question):
-            if (
-                question.get("shell")
-                and safe(question["question"]) != question["question"]
-            ):
-                return ["拒绝"]
             async with job["card_lock"]:
                 return await self.decisions.ask(job, question)
 
