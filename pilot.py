@@ -1436,7 +1436,9 @@ class Pilot:
             return await send(
                 label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
                 (
-                    "已接管 · 可写。直接发送任务，切换、退出或闲置 30 分钟后结束接管。\n\n"
+                    "已接管 · 项目内普通文件可直接修改，命令行和敏感文件仍需确认。切换、退出或闲置 30 分钟后结束接管。\n\n"
+                    if active and self.access(k, p) == "Claude"
+                    else "已接管 · 可写。直接发送任务，切换、退出或闲置 30 分钟后结束接管。\n\n"
                     if active and self.access(k, p)
                     else "已进入会话，直接发消息即可继续。\n\n"
                     if active
@@ -1667,7 +1669,15 @@ class Pilot:
 
             job["accept_takeover"] = accept_takeover
 
+        if e == "A" and takeover == "Claude":
+            job["claude_access"] = lambda: self.access(target, p) == "Claude"
+
         async def ask(question):
+            if (
+                question.get("shell")
+                and safe(question["question"]) != question["question"]
+            ):
+                return ["拒绝"]
             async with job["card_lock"]:
                 return await self.decisions.ask(job, question)
 

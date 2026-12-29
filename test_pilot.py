@@ -790,6 +790,87 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             file.unlink()
             self.assertEqual(engines.claude_owner(sid), "")
 
+    async def test_claude_takeover_scopes_automatic_edits(self):
+        import engines
+
+        self.bot.select("A1", pilot.TEST, policy="Claude")
+        ask = AsyncMock(return_value=["拒绝"])
+        job = dict(
+            takeover="Claude",
+            claude_access=lambda: self.bot.access("A1", pilot.TEST) == "Claude",
+            ask=ask,
+        )
+
+        async def edit(name, **args):
+            req = dict(
+                tool_name="Edit", input={"file_path": str(pilot.TEST / name)}, **args
+            )
+            return await engines.approve_edit(pilot.TEST, job, req)
+
+        self.assertTrue(await edit("Sources/App.swift"))
+        self.assertTrue(await edit("tests/test_app.py"))
+        self.assertFalse(await edit("../outside"))
+        (pilot.TEST / "outside").symlink_to(pilot.BASE)
+        self.assertFalse(await edit("outside/test.txt"))
+        ask.assert_not_called()
+        for name in [
+            ".env",
+            ".git/config",
+            ".claude/settings.json",
+            "CLAUDE.md",
+            "signing.key",
+        ]:
+            self.assertFalse(await edit(name))
+        self.assertFalse(await edit("source.py", server_policy_ask_only=True))
+        self.assertEqual(ask.await_count, 6)
+        self.bot.select("A2", pilot.TEST, policy="Claude")
+        self.assertFalse(await edit("Sources/App.swift"))
+        self.assertEqual(ask.await_count, 7)
+        job["takeover"] = ""
+        self.assertFalse(await edit("ordinary.txt"))
+
+    async def test_claude_bash_only_for_live_takeover_and_explicit_approval(self):
+        import json
+
+        import engines
+
+        for sid, write, active in [
+            ("", True, True),
+            ("1", False, True),
+            ("1", True, False),
+        ]:
+            args = engines.command("A", sid, write, takeover=active)
+            self.assertNotIn("Bash", args[args.index("--tools") + 1])
+        args = engines.command("A", "1", True, takeover=True)
+        self.assertIn("--restricted", args)
+        self.assertIn("Bash", args[args.index("--tools") + 1])
+        self.assertEqual(
+            json.loads(args[args.index("--settings") + 1])["permissions"]["ask"],
+            ["Bash"],
+        )
+        data = dict(command="swift test")
+        job = dict(
+            takeover="Claude",
+            claude_access=lambda: True,
+            ask=AsyncMock(return_value=["允许一次"]),
+        )
+        self.assertTrue(await engines.approve_shell(job, data))
+        q = job["ask"].await_args.args[0]
+        self.assertIn("swift test", q["question"])
+        self.assertTrue(q["approval"] and q["shell"])
+        self.assertFalse(await engines.approve_shell(job, {"command": "x" * 1201}))
+        self.assertFalse(await engines.approve_shell(job, {"command": "bad\rhidden"}))
+        job["ask"].assert_awaited_once()
+        job["ask"].return_value = ["拒绝"]
+        self.assertFalse(await engines.approve_shell(job, data))
+
+        async def switch(q):
+            job["claude_access"] = lambda: False
+            return ["允许一次"]
+
+        job["ask"] = switch
+        self.assertFalse(await engines.approve_shell(job, data))
+
     async def test_claude_changed_id_stops(self):
         import engines
 

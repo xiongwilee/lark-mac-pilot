@@ -17,7 +17,7 @@ from pathlib import Path
 GUIDE = """You are working via Mac Pilot. When you need a user decision, always ask using {tool} and wait for the result, including for follow-up questions. Use concise distinct choices in the user's language. Do not put questions only in final prose. Never request passwords or secrets. Do not ask if the task is already clear."""
 
 
-def command(e, sid, write):
+def command(e, sid, write, *, takeover=False):
     if e == "C":
         args = [
             "codex",
@@ -40,13 +40,17 @@ def command(e, sid, write):
                 for name in settings.get(section, {}):
                     args += ["-c", f"{section}.{name}.enabled=false"]
         return args
+    shell = bool(sid and write and takeover)
     return [
         "claude",
         "-p",
         "--restricted",
         "--strict-mcp-config",
         "--tools",
-        "AskUserQuestion,Read,Glob,Grep" + (",Write,Edit" if write else ""),
+        "AskUserQuestion,Read,Glob,Grep"
+        + (",Write,Edit" if write else "")
+        + (",Bash" if shell else ""),
+        *(["--settings", '{"permissions":{"ask":["Bash"]}}'] if shell else []),
         "--permission-mode",
         "manual",
         "--permission-prompt-tool",
@@ -201,6 +205,69 @@ async def claude(proc, sid, cwd, prompt, write, job):
         ) from None
 
 
+def active_takeover(job):
+    return job.get("takeover") == "Claude" and job.get("claude_access", lambda: False)()
+
+
+async def approve_edit(cwd, job, req):
+    data = req["input"]
+    raw = data.get("file_path")
+    if not raw:
+        return False
+    path = cwd / raw
+    try:
+        resolved = path.resolve()
+        if resolved == cwd or not resolved.is_relative_to(cwd):
+            return False
+        ordinary = (
+            path == resolved
+            and not any(
+                part.startswith(".") for part in resolved.relative_to(cwd).parts
+            )
+            and resolved.name.casefold()
+            not in {
+                "claude.md",
+                "agents.md",
+                "mcp.json",
+                "credentials",
+                "id_rsa",
+                "id_ed25519",
+            }
+            and resolved.suffix.casefold()
+            not in {".pem", ".key", ".p12", ".pfx", ".mobileprovision"}
+            and (
+                not resolved.exists()
+                or (resolved.is_file() and resolved.stat().st_nlink == 1)
+            )
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if (
+        ordinary
+        and active_takeover(job)
+        and not req.get("decision_reason_type")
+        and not req.get("server_policy_ask_only")
+    ):
+        return True
+    detail = data.get("new_string", data.get("content", ""))
+    q = dict(question=f"{req['tool_name']} · {path}\n{detail[:1200]}", approval=True)
+    return await job["ask"](q) == ["允许一次"]
+
+
+async def approve_shell(job, data):
+    cmd = data.get("command", "")
+    if not active_takeover(job) or not isinstance(cmd, str) or not cmd.strip():
+        return False
+    if (
+        len(cmd) > 1200
+        or "```" in cmd
+        or any(not c.isprintable() and c != "\n" for c in cmd)
+    ):
+        return False
+    q = dict(question=f"命令行 · Bash\n```sh\n{cmd}\n```", approval=True, shell=True)
+    return await job["ask"](q) == ["允许一次"] and active_takeover(job)
+
+
 async def claude_stream(proc, sid, cwd, prompt, write, job):
     await put(
         proc,
@@ -238,14 +305,15 @@ async def claude_stream(proc, sid, cwd, prompt, write, job):
                         behavior="allow", updatedInput={**data, "answers": answers}
                     )
                 elif tool in ("Edit", "Write") and write:
-                    f = Path(data.get("file_path", ""))
-                    if (cwd / f).resolve().is_relative_to(cwd):
-                        detail = data.get("new_string", data.get("content", ""))
-                        q = dict(
-                            question=f"{tool} · {f}\n{detail[:1200]}", approval=True
+                    if await approve_edit(cwd, job, req):
+                        response = dict(behavior="allow", updatedInput=data)
+                elif tool == "Bash" and write and sid:
+                    if await approve_shell(job, data):
+                        response = dict(behavior="allow", updatedInput=data)
+                    else:
+                        response["message"] = (
+                            "Command not approved. Do not retry. If too long or sensitive, request a short, reviewable command."
                         )
-                        if await job["ask"](q) == ["允许一次"]:
-                            response = dict(behavior="allow", updatedInput=data)
             await put(
                 proc,
                 dict(
@@ -853,7 +921,7 @@ async def turn(e, sid, cwd, prompt, write, job):
         check_claude_available(sid)
     env = engine_env()
     proc = await aio.create_subprocess_exec(
-        *command(e, sid, write),
+        *command(e, sid, write, takeover=e == "A" and active_takeover(job)),
         cwd=cwd,
         env=env,
         stdin=aio.subprocess.PIPE,
