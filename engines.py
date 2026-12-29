@@ -457,22 +457,12 @@ def claude_owner(sid):
     return ""
 
 
-async def open_claude_desktop(sid, cwd):
-    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sid):
-        raise EngineError("Claude 会话 ID 无效。")
-    owner = claude_owner(sid)
-    if owner == "桌面端":
-        return "原会话已在 Claude 桌面端打开。"
-    if owner:
-        raise EngineError("原会话仍在使用中，请等任务结束后再交接。")
+async def launch_desktop(cwd, *args):
     # The official desktop command requires a terminal. No prompt or shell input.
     master, slave = os.openpty()
     try:
         proc = await aio.create_subprocess_exec(
-            "claude",
-            "--desktop",
-            "--resume",
-            sid,
+            *args,
             cwd=cwd,
             env=engine_env(),
             stdin=slave,
@@ -481,7 +471,7 @@ async def open_claude_desktop(sid, cwd):
             start_new_session=True,
         )
         try:
-            await aio.wait_for(proc.wait(), 8)
+            return await aio.wait_for(proc.wait(), 8)
         finally:
             if proc.returncode is None:
                 proc.kill()
@@ -489,10 +479,31 @@ async def open_claude_desktop(sid, cwd):
     finally:
         os.close(slave)
         os.close(master)
+
+
+async def open_project(engine, path):
+    args = (
+        ("/usr/bin/open", "-b", "com.openai.codex", str(path))
+        if engine == "C"
+        else ("claude", "--desktop")
+    )
+    if await launch_desktop(path, *args):
+        raise EngineError("桌面端未接受打开请求。")
+
+
+async def open_claude_desktop(sid, cwd):
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sid):
+        raise EngineError("Claude 会话 ID 无效。")
+    owner = claude_owner(sid)
+    if owner == "桌面端":
+        return "原会话已在 Claude 桌面端打开。"
+    if owner:
+        raise EngineError("原会话仍在使用中，请等任务结束后再交接。")
+    status = await launch_desktop(cwd, "claude", "--desktop", "--resume", sid)
     for _ in range(24):
         if claude_owner(sid) == "桌面端":
             return "已在 Claude 桌面端打开原会话。两端共用历史，请勿删除会话。"
-        if proc.returncode:
+        if status:
             break
         await aio.sleep(0.25)
     raise EngineError(

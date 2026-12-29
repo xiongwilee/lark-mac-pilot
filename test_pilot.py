@@ -974,6 +974,75 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.get("focus"), "C1")
         self.assertEqual(self.bot.get("latest:chat"), "old")
 
+    async def test_create_project_from_each_agent_list(self):
+        for code, label in pilot.ENG.items():
+            self.bot.select("Cprevious", pilot.TEST, policy="项目可写")
+            self.bot.send.return_value = "input" + code
+            await self.bot.dispatch(f"浏览 {code} 项目")
+            action = dict(self.bot.send.await_args.args[2])["新建项目"]
+            await self.bot.dispatch(action, origin="list")
+            self.assertIn(label, self.bot.send.await_args.args[0])
+            reply = {
+                **self.event,
+                "reply_to": "input" + code,
+                "message_id": "name" + code,
+                "content": "旅行助手 v1.0",
+            }
+            await self.bot.event(reply)
+            root = pilot.HOME / "Workspace" / "MacPilot" / label / "旅行助手 v1.0"
+            self.assertTrue(root.is_dir())
+            self.assertIn(root, pilot.projects(code))
+            self.assertNotIn(root, pilot.projects("C" if code == "A" else "A"))
+            self.assertEqual(self.bot.access("Cprevious", pilot.TEST), "项目可写")
+            buttons = dict(self.bot.send.await_args.args[2])
+            await self.bot.event(
+                {**reply, "message_id": "again" + code, "content": "另一个"}
+            )
+            self.assertFalse((root.parent / "另一个").exists())
+            with patch.object(pilot, "open_project") as launch:
+                await self.bot.dispatch(buttons["在桌面端打开项目"], origin="created")
+                launch.assert_awaited_once_with(code, root)
+            await self.bot.dispatch(buttons["在项目中新建会话"])
+            key = self.bot.get("focus")
+            self.assertTrue(key.startswith(code + "new"))
+            self.assertEqual(self.bot.get("dir:" + key), str(root))
+            self.assertFalse(self.bot.access(key, root))
+            with patch.object(
+                pilot.sidebar,
+                "codex" if code == "C" else "claude",
+                return_value={pilot.TEST: "Other", root: "Custom"},
+            ):
+                self.assertEqual(
+                    list(pilot.projects(code).items()),
+                    [(pilot.TEST, "Other"), (root, "Custom")],
+                )
+
+    def test_create_project_rejects_paths_collisions_and_links(self):
+        for name in ("", "..", "/tmp", "../x", "a/b", ".git", "a\nb", "a" * 65):
+            with self.assertRaises(ValueError):
+                pilot.create_project("C", name)
+        root = pilot.create_project("C", "Example")
+        (root / "keep").touch()
+        with self.assertRaises(FileExistsError):
+            pilot.create_project("C", "Example")
+        self.assertTrue((root / "keep").exists())
+        pilot.project_root("A").symlink_to(pilot.TEST, target_is_directory=True)
+        with self.assertRaises(OSError):
+            pilot.create_project("A", "Outside")
+        self.assertFalse((pilot.TEST / "Outside").exists())
+        self.assertFalse(pilot.projects("A"))
+
+    async def test_desktop_project_launch_arguments(self):
+        import engines
+
+        with patch.object(engines, "launch_desktop", return_value=0) as launch:
+            await engines.open_project("A", pilot.TEST)
+            launch.assert_awaited_once_with(pilot.TEST, "claude", "--desktop")
+            await engines.open_project("C", pilot.TEST)
+            launch.assert_awaited_with(
+                pilot.TEST, "/usr/bin/open", "-b", "com.openai.codex", str(pilot.TEST)
+            )
+
     async def test_project_tree(self):
         paths = [pilot.ROOT / f"Example {i:02}" for i in range(12)]
         rows = {f"C{i}": (100 - i, paths[10], "Sample", None) for i in range(11)}
@@ -990,7 +1059,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ):
             self.bot.select("Cnew", paths[0])
             await self.bot.dispatch("项目")
-            buttons = self.bot.send.await_args.args[2]
+            create_button, *buttons = self.bot.send.await_args.args[2]
+            self.assertEqual(create_button, ("新建项目", "创建项目 C"))
             self.assertEqual(
                 len([c for _, c in buttons if c.startswith("项目会话 ")]), 10
             )
@@ -1124,7 +1194,8 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             patch.object(pilot, "catalog", return_value={}),
         ):
             await self.bot.dispatch("项目")
-            buttons = self.bot.send.await_args.args[2]
+            create_button, *buttons = self.bot.send.await_args.args[2]
+            self.assertEqual(create_button, ("新建项目", "创建项目 C"))
             self.assertNotEqual(buttons[0][0], buttons[1][0])
             self.assertIsNone(pilot.resolve_project("same", "C"))
             await self.bot.dispatch(buttons[0][1])

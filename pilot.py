@@ -25,6 +25,7 @@ from engines import (
     desktop_result,
     idle_desktop_session,
     open_claude_desktop,
+    open_project,
     release_claude,
     run,
     side_answer,
@@ -168,6 +169,39 @@ def new_directory():
     return Path(tempfile.mkdtemp(prefix="chat-", dir=root))
 
 
+def project_root(engine):
+    return HOME / "Workspace" / "MacPilot" / ENG[engine]
+
+
+def valid_project_name(name):
+    return bool(
+        re.fullmatch(r"[\w][\w .-]{0,63}", name) and not name.endswith((" ", "."))
+    )
+
+
+def create_project(engine, name):
+    if not valid_project_name(name):
+        raise ValueError("Invalid project name")
+    root = project_root(engine)
+    # Never traverse a symlink or adopt an existing directory on name collision.
+    fd = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in root.relative_to(HOME).parts:
+            try:
+                os.mkdir(component, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(
+                component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+            )
+            os.close(fd)
+            fd = child
+        os.mkdir(name, mode=0o700, dir_fd=fd)
+    finally:
+        os.close(fd)
+    return root / name
+
+
 def projects(engine="", ordered=False):
     result = {}
     if engine != "A":
@@ -175,6 +209,22 @@ def projects(engine="", ordered=False):
     if engine != "C":
         for path, name in sidebar.claude(HOME, ordered).items():
             result.setdefault(path, name)
+    # Keep desktop ordering once a new workspace appears in the native sidebar.
+    local = {}
+    for code in [engine] if engine else ENG:
+        root = project_root(code)
+        try:
+            if sidebar.usable(root):
+                for path in sorted(root.iterdir()):
+                    if (
+                        path not in result
+                        and valid_project_name(path.name)
+                        and sidebar.usable(path)
+                    ):
+                        local[path] = path.name
+        except (OSError, RuntimeError):
+            continue
+    result = local | result
     if not engine:
         result[TEST] = "test"
         for path in sidebar.projectless(HOME):
@@ -477,6 +527,8 @@ class Pilot:
         print("received", "card" if iscard else "text", flush=True)
         origin = d["message_id"] if iscard else ""
         reply = d.get("reply_to", "")
+        if not origin and reply and (engine := self.get("project-input:" + reply)):
+            return await self.finish_project(engine, reply, cmd)
         if not origin and not reply:
             cmd = shortcut(cmd)
         if not origin and (SIDE.match(cmd) or (reply and reply in self.side_cards)):
@@ -677,6 +729,36 @@ class Pilot:
             print("side delivery error", type(exc).__name__, flush=True)
         finally:
             self.side_tasks.pop(key, None)
+
+    async def finish_project(self, engine, reply, name):
+        retry = [("重新输入", "创建项目 " + engine), HOME_BUTTON]
+        if engine not in ENG:
+            return await self.send(
+                "创建入口已失效", "请从项目列表重新创建。", [HOME_BUTTON]
+            )
+        if not valid_project_name(name):
+            return await self.send(
+                "项目名不可用",
+                "请用 1–64 个字，支持中文、字母、数字、下划线和内部空格、点、短横线。请勿输入路径。",
+                retry,
+            )
+        try:
+            path = await aio.to_thread(create_project, engine, name)
+        except FileExistsError:
+            return await self.send("项目已存在", "未覆盖原目录，请换一个名字。", retry)
+        except OSError:
+            return await self.send("创建失败", "请检查项目目录和 Mac 写入权限。", retry)
+        self.put("project-input:" + reply, "used", 86400)
+        return await self.send(
+            f"{ENG[engine]} · 项目已创建",
+            f"{path}\n当前会话保持不变。可新建会话，或在桌面端打开项目。",
+            [
+                new_button(engine, path),
+                ("在桌面端打开项目", f"桌面项目 {engine} {name}"),
+                ("查看项目列表", f"浏览 {engine} 项目"),
+                HOME_BUTTON,
+            ],
+        )
 
     async def dispatch(self, cmd, reply="", origin=""):
         send = self.send
@@ -976,6 +1058,37 @@ class Pilot:
             self.transfers.clear()
             self.pending.clear()
             return await send("Mac Pilot", "已退出，运行中的任务会继续。")
+        if cmd == "新建项目" or cmd in ("创建项目 A", "创建项目 C"):
+            code = agent if cmd == "新建项目" else cmd[-1]
+            if not code:
+                return await send(
+                    "新建项目",
+                    "请选择 Agent。",
+                    [(name, "创建项目 " + key) for key, name in ENG.items()],
+                )
+            mid = await send(
+                f"{ENG[code]} · 新建项目",
+                f"请在 10 分钟内引用回复这张卡片，输入项目名，例如「旅行助手」。只填名称，不填路径。\n创建位置：{project_root(code)}",
+                [("返回项目列表", f"浏览 {code} 项目"), HOME_BUTTON],
+            )
+            if mid:
+                self.put("project-input:" + mid, code, 600)
+            return
+        if origin and cmd.startswith("桌面项目 "):
+            _, code, name = cmd.split(" ", 2)
+            if code not in ENG or not valid_project_name(name):
+                return await send("项目不可用", "请重新选择。")
+            path = project_root(code) / name
+            if not sidebar.usable(path):
+                return await send("项目不可用", "目录已移动或不可访问。")
+            try:
+                await open_project(code, path)
+                body = "已请求桌面端打开项目。如果桌面提示信任目录，请在 Mac 上核对。"
+            except (EngineError, OSError, TimeoutError):
+                body = "未确认桌面端打开成功，仍可在 Lark 中新建会话。"
+            return await send(
+                f"{ENG[code]} · {name}", body, [new_button(code, path), HOME_BUTTON]
+            )
         # Keep the originating section through pagination without changing focus.
         prefix = ""
         if cmd.startswith(("浏览 A 项目", "浏览 C 项目")):
@@ -990,7 +1103,11 @@ class Pilot:
             total = max(1, (len(paths) + size - 1) // size)
             n = int(cmd[2:]) if cmd[2:].strip().isdecimal() else 0
             n = min(n // size, total - 1) * size
-            buttons = []
+            buttons = (
+                [("新建项目", "创建项目 " + engine if engine else "新建项目")]
+                if not n
+                else []
+            )
             for p, label in paths[n : n + size]:
                 if sum(other == label for _, other in paths) > 1:
                     label = f"{label} · {p.parent}"
@@ -1079,6 +1196,12 @@ class Pilot:
             if project:
                 if engine:
                     buttons.append(new_button(engine, project))
+                    if project.parent == project_root(engine) and valid_project_name(
+                        project.name
+                    ):
+                        buttons.append(
+                            ("在桌面端打开项目", f"桌面项目 {engine} {project.name}")
+                        )
                 else:
                     buttons.append(("在项目中新建会话", f"选择 {project}"))
                 buttons.append(("返回项目", f"{prefix}项目 {parent}"))
