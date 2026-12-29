@@ -18,6 +18,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(pilot, "HOME", base))
         self.enterContext(patch.object(pilot, "TEST", base / "test"))
         pilot.TEST.mkdir()
+        self.login = self.enterContext(patch.object(pilot, "check_claude_login"))
         self.bot = pilot.Pilot()
         self.addCleanup(self.bot.db.close)
         self.bot.send = AsyncMock()
@@ -345,6 +346,160 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(engines.EngineError):
                     check(binary)
             self.assertTrue(all(c.args == (55, 0) for c in probe.call_args_list))
+
+    def test_claude_login_requires_explicit_success(self):
+        import subprocess
+
+        import engines
+
+        with patch.object(engines.subprocess, "run") as run:
+            for status, output in [
+                (1, b'{"loggedIn":false}'),
+                (0, b'{"loggedIn":"true"}'),
+                (1, b'{"loggedIn":true}'),
+                (0, b"private-data"),
+            ]:
+                run.return_value = subprocess.CompletedProcess([], status, output)
+                with self.assertRaises(engines.ClaudeAuthError) as failure:
+                    engines.check_claude_login()
+                self.assertNotIn("private-data", str(failure.exception))
+            run.return_value = subprocess.CompletedProcess([], 0, b'{"loggedIn":true}')
+            engines.check_claude_login()
+            self.assertEqual(
+                run.call_args.args[0], ["claude", "auth", "status", "--json"]
+            )
+            self.assertEqual(run.call_args.kwargs["env"], engines.engine_env())
+            run.side_effect = subprocess.TimeoutExpired("claude", 5)
+            with self.assertRaisesRegex(engines.ClaudeAuthError, "超时"):
+                engines.check_claude_login()
+
+    async def test_expired_login_blocks_takeover_and_new_tasks(self):
+        import engines
+
+        self.login.side_effect = engines.ClaudeAuthError(engines.CLAUDE_LOGIN)
+        self.bot.select("Cprevious", pilot.TEST, policy="项目可写")
+        with (
+            patch.object(
+                pilot, "catalog", return_value={"A1": (1, pilot.TEST, "Title", None)}
+            ),
+            patch.object(pilot, "idle_desktop_session") as idle,
+            patch.object(pilot, "release_claude") as release,
+            patch.object(pilot, "run") as run,
+        ):
+            await self.bot.dispatch("通知进入 A1", origin="notice")
+            self.assertEqual(self.bot.access("Cprevious", pilot.TEST), "项目可写")
+            self.assertIn("claude auth login", self.bot.send.await_args.args[1])
+            retry = dict(self.bot.send.await_args.args[2])["重新检查登录"]
+            self.bot.select("A1", pilot.TEST, policy="Claude")
+            await self.bot.dispatch("更新文档")
+            self.assertFalse(self.bot.access("A1", pilot.TEST))
+            await self.bot.dispatch("新建 Claude test")
+            await self.bot.dispatch("新任务")
+            self.assertIn("未提交消息", self.bot.send.await_args.args[1])
+            self.login.side_effect = None
+            await self.bot.dispatch(retry, origin="status")
+            self.assertIn("已登录", self.bot.send.await_args.args[0])
+            self.assertFalse(self.bot.jobs)
+            idle.assert_not_called()
+            release.assert_not_called()
+            run.assert_not_called()
+
+    async def test_expired_login_after_release_offer_never_signals_worker(self):
+        import engines
+
+        file = pilot.TEST / "history.jsonl"
+        file.touch()
+        self.bot.select("Cprevious", pilot.TEST, policy="项目可写")
+        worker = (123, "start", 1)
+        with (
+            patch.object(
+                pilot, "catalog", return_value={"A1": (1, pilot.TEST, "Title", file)}
+            ),
+            patch.object(pilot, "idle_desktop_session", return_value=worker),
+            patch.object(engines, "idle_desktop_session", return_value=worker),
+            patch.object(
+                engines,
+                "check_claude_login",
+                side_effect=engines.ClaudeAuthError(engines.CLAUDE_LOGIN),
+            ),
+            patch.object(engines.os, "kill") as kill,
+            patch.object(pilot, "run") as run,
+        ):
+            await self.bot.offer_release("A1", pilot.TEST, "Title", "task")
+            cmd = dict(self.bot.send.await_args.args[2])["释放并发送"]
+            await self.bot.dispatch(cmd, origin="card")
+            self.assertIn("未释放桌面进程", self.bot.send.await_args.args[1])
+            self.assertEqual(self.bot.access("Cprevious", pilot.TEST), "项目可写")
+            await self.bot.dispatch(cmd, origin="card")
+            self.assertIn("已失效", self.bot.send.await_args.args[0])
+            kill.assert_not_called()
+            run.assert_not_called()
+
+    async def test_claude_errors_are_actionable_without_raw_output(self):
+        import engines
+
+        for event, expected in [
+            (
+                dict(
+                    type="assistant",
+                    error="authentication_failed",
+                    message=dict(content=[dict(type="text", text="private-data")]),
+                ),
+                "claude auth login",
+            ),
+            (
+                dict(
+                    type="result",
+                    is_error=True,
+                    result="Failed to authenticate: this login reached its time limit",
+                ),
+                "claude auth login",
+            ),
+            (dict(type="result", is_error=True, result="rate_limit"), "请求受限"),
+            (dict(type="result", is_error=True, result="billing_error"), "额度"),
+            (dict(type="result", is_error=True, result="connection_error"), "连接失败"),
+            (dict(type="result", is_error=True, result="permission_error"), "权限"),
+            (dict(type="result", subtype="error_during_execution"), "未识别"),
+        ]:
+
+            async def events(proc):
+                yield {**event, "errors": ["private-data"]}
+
+            with (
+                patch.object(engines, "receive", events),
+                patch.object(engines, "put"),
+                patch.object(engines, "report") as report,
+            ):
+                with self.assertRaisesRegex(engines.EngineError, expected) as failure:
+                    await engines.claude(None, "a", pilot.TEST, "hello", False, {})
+                self.assertNotIn("private-data", str(failure.exception))
+                report.assert_not_called()
+
+    async def test_claude_runtime_auth_failure_revokes_only_matching_grant(self):
+        import engines
+
+        self.bot.select("A1", pilot.TEST, policy="Claude")
+        with patch.object(
+            pilot, "run", side_effect=engines.ClaudeAuthError(engines.CLAUDE_LOGIN)
+        ):
+            self.bot.start_job(
+                "A1",
+                "A",
+                "1",
+                pilot.TEST,
+                "task",
+                True,
+                "Claude",
+                "job",
+                "mid",
+                takeover="Claude",
+            )
+            await self.bot.jobs["A1"]["task"]
+        self.assertEqual(self.bot.get("focus"), "A1")
+        self.assertFalse(self.bot.access("A1", pilot.TEST))
+        self.assertIn("登录失效", self.bot.send.await_args.args[0])
+        self.assertIn(pilot.LOGIN_BUTTON, self.bot.send.await_args.args[2])
+        self.assertIn("claude auth login", self.bot.send.await_args.args[1])
 
     async def test_claude_release_and_send_once(self):
         key = "Atest"

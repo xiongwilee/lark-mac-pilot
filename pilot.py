@@ -19,8 +19,10 @@ import sidebar
 from decisions import Decisions
 from engines import (
     LOCAL_PROJECT,
+    ClaudeAuthError,
     EngineError,
     check_claude_available,
+    check_claude_login,
     desktop_history,
     desktop_result,
     idle_desktop_session,
@@ -39,6 +41,7 @@ ENG = {"C": "Codex", "A": "Claude"}
 PROGRESS_INTERVAL = 5
 HEARTBEAT_INTERVAL = 30
 HOME_BUTTON = ("回到工作台", "工作台")
+LOGIN_BUTTON = ("重新检查登录", "检查 Claude 登录")
 NEW_CHAT_BUTTON = ("新建会话（项目无关）", "新建会话")
 os.umask(0o077)
 
@@ -580,6 +583,28 @@ class Pilot:
         label = "接管当前会话（可写）" if current else "接管此会话（可写）"
         return (label, "通知进入 " + key)
 
+    def clear_claude_access(self, key):
+        if key and self.get("focus") == key and self.get("writable") == key:
+            self.put("writable", "")
+            self.put("takeover", "")
+
+    async def login_blocked(self, key, error):
+        self.clear_claude_access(key)
+        await self.send(
+            "Claude · 登录检查未通过",
+            str(error)
+            + "\n未释放桌面进程，未提交消息。登录后请重新发送，系统不会自动重发。",
+            [LOGIN_BUTTON, HOME_BUTTON],
+        )
+
+    async def claude_ready(self, key):
+        try:
+            await aio.to_thread(check_claude_login)
+        except ClaudeAuthError as exc:
+            await self.login_blocked(key, exc)
+            return False
+        return True
+
     async def offer_release(self, key, path, title, task=None):
         label = "Claude · " + context_name(path)
         try:
@@ -715,7 +740,12 @@ class Pilot:
                     if isinstance(exc, EngineError)
                     else "追问超时或无法读取对话，请稍后重试。"
                 )
-                await self.send(title, detail + " 原会话未变更。", [HOME_BUTTON])
+                buttons = (
+                    [LOGIN_BUTTON, HOME_BUTTON]
+                    if isinstance(exc, ClaudeAuthError)
+                    else [HOME_BUTTON]
+                )
+                await self.send(title, detail + " 原会话未变更。", buttons)
                 return
             follow = [
                 *history,
@@ -787,6 +817,14 @@ class Pilot:
             if not request or request[0] < time.monotonic() or not request[4]:
                 return await send("追问已失效", "请重新发送 /btw 问题。", [HOME_BUTTON])
             return await self.ask_side(request[1], request[4])
+        if cmd == "检查 Claude 登录":
+            if await self.claude_ready(""):
+                return await send(
+                    "Claude · 已登录",
+                    "CLI 已报告登录成功。可重新接管或发送任务。",
+                    [HOME_BUTTON],
+                )
+            return
         if cmd in ("接管当前会话", "接管"):
             if not current or current[1:].startswith("new"):
                 return await send(
@@ -1278,6 +1316,8 @@ class Pilot:
             try:
                 await release_claude(key[1:], path, worker)
                 check_claude_available(key[1:])
+            except ClaudeAuthError as exc:
+                return await self.login_blocked(key, exc)
             except (EngineError, OSError) as exc:
                 return await send(
                     "未接管",
@@ -1316,6 +1356,8 @@ class Pilot:
                         self.put("local-project:" + origin, "", 0)
                         policy = LOCAL_PROJECT
                     elif k.startswith("A"):
+                        if not await self.claude_ready(k):
+                            return
                         try:
                             check_claude_available(k[1:])
                         except EngineError:
@@ -1478,6 +1520,8 @@ class Pilot:
         ):
             return await send("项目忙", "请等当前任务结束或先停止。")
         label = ENG[e] + " · " + context_name(p)
+        if e == "A" and not await self.claude_ready(target):
+            return
         if e == "A" and sid:
             try:
                 check_claude_available(sid)
@@ -1640,6 +1684,8 @@ class Pilot:
                 buttons.append(("上一页", f"结果页 {index - 1}"))
             if index + 1 < len(parts):
                 buttons.append(("下一页", f"结果页 {index + 1}"))
+        if title.endswith(" · 登录失效") and dest.startswith("A"):
+            buttons.append(LOGIN_BUTTON)
         if side is None and dest and not dest[1:].startswith("new"):
             buttons.extend([self.takeover_button(dest), side_button(dest)])
         if not notice and side is None:
@@ -1757,6 +1803,9 @@ class Pilot:
                 outcome = "已停止"
                 body = "已停止，已有改动不会回滚。"
         except EngineError as err:
+            if isinstance(err, ClaudeAuthError):
+                self.clear_claude_access(key)
+                outcome = "登录失效"
             if (
                 job.get("takeover") == LOCAL_PROJECT
                 and self.access(key, p) == LOCAL_PROJECT

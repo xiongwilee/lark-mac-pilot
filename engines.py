@@ -73,7 +73,7 @@ async def receive(proc):
             yield json.loads(line)
         except ValueError:
             continue
-    raise RuntimeError("engine disconnected")
+    raise EngineDisconnected("engine disconnected")
 
 
 def visible_text(item):
@@ -92,7 +92,116 @@ def report(job, text):
         job["progress"](text)
 
 
+class EngineDisconnected(RuntimeError):
+    pass
+
+
+class EngineError(RuntimeError):
+    """A diagnostic safe to show on the owner's card."""
+
+
+class ClaudeAuthError(EngineError):
+    pass
+
+
+CLAUDE_LOGIN = "Claude Code CLI 未登录或登录已失效。请在 Mac 终端运行 claude auth login 完成登录，再回到 Lark 重试。"
+
+
+def check_claude_login():
+    """Use the worker's own CLI environment. Never log account data or stderr."""
+    try:
+        status = subprocess.run(
+            ["claude", "auth", "status", "--json"],
+            env=engine_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        data = json.loads(status.stdout)
+    except FileNotFoundError:
+        raise ClaudeAuthError(
+            "找不到 Claude Code CLI，请检查 Mac 上的安装和服务路径。"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise ClaudeAuthError("检查 Claude CLI 登录状态超时，请稍后重试。") from None
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        if data.get("loggedIn") is False:
+            raise ClaudeAuthError(CLAUDE_LOGIN)
+        if status.returncode == 0 and data.get("loggedIn") is True:
+            return
+    raise ClaudeAuthError(
+        "无法确认 Claude CLI 登录状态，请在 Mac 终端运行 claude auth status 检查。"
+    )
+
+
+def claude_failure(event):
+    # Match only known errors. Raw model output can contain prompts or credentials.
+    detail = " ".join(
+        str(event.get(k, "")) for k in ("error", "subtype", "result", "errors")
+    ).lower()
+    if any(
+        x in detail
+        for x in (
+            "authentication_failed",
+            "authentication_error",
+            "failed to authenticate",
+            "not logged in",
+            "invalid api key",
+            "claude auth login",
+            "oauth token has expired",
+        )
+    ):
+        return ClaudeAuthError(CLAUDE_LOGIN)
+    if any(
+        x in detail
+        for x in (
+            "billing_error",
+            "credit balance",
+            "insufficient credits",
+            "usage limit",
+        )
+    ):
+        return EngineError("Claude 可用额度不足，请检查账户额度或等待恢复。")
+    if any(
+        x in detail
+        for x in ("rate_limit", "rate limit", "overloaded_error", "too many requests")
+    ):
+        return EngineError("Claude 请求受限或服务繁忙，请稍后重试。")
+    if any(
+        x in detail for x in ("permission_denied", "permission_error", "access denied")
+    ):
+        return EngineError("Claude 拒绝了访问请求，请检查账号和模型权限。")
+    if any(
+        x in detail
+        for x in (
+            "connection_error",
+            "connection error",
+            "timed out",
+            "network error",
+            "econnreset",
+        )
+    ):
+        return EngineError("Claude 服务连接失败或超时，请检查 Mac 网络后重试。")
+    if "no conversation found" in detail:
+        return EngineError("Claude 未找到原会话，请核对项目和桌面会话。")
+    return EngineError(
+        "Claude CLI 返回了未识别的错误，请检查原会话进度，避免重复提交。"
+    )
+
+
 async def claude(proc, sid, cwd, prompt, write, job):
+    try:
+        return await claude_stream(proc, sid, cwd, prompt, write, job)
+    except (EngineDisconnected, BrokenPipeError, ConnectionResetError):
+        raise EngineError(
+            "Claude CLI 连接中断，未收到最终结果。请检查原会话进度后再重试。"
+        ) from None
+
+
+async def claude_stream(proc, sid, cwd, prompt, write, job):
     await put(
         proc,
         dict(
@@ -147,17 +256,15 @@ async def claude(proc, sid, cwd, prompt, write, job):
                 ),
             )
         elif typ == "assistant":
+            if d.get("error"):
+                raise claude_failure(d)
             job["stage"] = "分析中"
             if not d.get("parent_tool_use_id"):
                 report(job, visible_text(d.get("message") or {}))
         elif typ == "result":
-            if d.get("is_error"):
-                raise RuntimeError("Claude result error")
+            if d.get("is_error") or str(d.get("subtype", "")).startswith("error"):
+                raise claude_failure(d)
             return d["session_id"], d["result"]
-
-
-class EngineError(RuntimeError):
-    """A diagnostic safe to show on the owner's card."""
 
 
 def desktop_history(sid, cwd):
@@ -616,6 +723,7 @@ async def release_claude(sid, cwd, expected):
     if worker != expected:
         raise EngineError("会话已发生变化，请重新检查。")
     await aio.sleep(0.4)
+    await aio.to_thread(check_claude_login)
     if await aio.to_thread(idle_desktop_session, sid, cwd) != worker:
         raise EngineError("桌面会话状态已变化，未释放。")
     try:
@@ -717,6 +825,8 @@ async def side_answer(engine, context, question):
         "缺少依据时说明，不要声称检查过实时状态或做过操作。\n"
         + json.dumps({"history": context, "question": question}, ensure_ascii=False)
     )
+    if engine == "A":
+        await aio.to_thread(check_claude_login)
     with tempfile.TemporaryDirectory(prefix="pilot-side-") as directory:
         proc = await aio.create_subprocess_exec(
             *side_command(engine),
