@@ -17,7 +17,89 @@ from pathlib import Path
 GUIDE = """You are working via Mac Pilot. When you need a user decision, always ask using {tool} and wait for the result, including for follow-up questions. Use concise distinct choices in the user's language. Do not put questions only in final prose. Never request passwords or secrets. Do not ask if the task is already clear."""
 
 
-def command(e, sid, write, *, takeover=False):
+FULL = "完整访问"
+CLAUDE_MODES = {
+    "Claude · Auto": "auto",
+    "Claude · 手动": "manual",
+    "Claude · 自动编辑": "acceptEdits",
+    "Claude · 计划": "plan",
+    "Claude · 完整访问": "bypassPermissions",
+}
+
+
+def desktop_policy(engine, sid, cwd):
+    """Only read the local desktop's own settings, never infer full access from a different conversation."""
+    home = Path.home()
+    try:
+        if engine == "C":
+            if sid:
+                return desktop_history(sid, cwd)[1]
+            dbpath = home / ".codex/.codex-global-state.sqlite"
+            with closing(
+                sqlite3.connect(dbpath.as_uri() + "?mode=ro", uri=True, timeout=1)
+            ) as db:
+                row = db.execute(
+                    "SELECT value FROM settings WHERE key='permission-selection-by-host-id:local'"
+                ).fetchone()
+            selection = json.loads(row[0]) if row else {}
+            if selection.get("kind") == "agent-mode":
+                return {
+                    "full-access": FULL,
+                    "auto": "项目可写",
+                    "read-only": "只读",
+                }.get(selection.get("agentMode"), "")
+            return ""
+        if engine != "A":
+            return ""
+        if not sid:
+            return "Claude · 手动"
+        if not re.fullmatch(r"[a-f0-9-]{36}", sid):
+            return ""
+        base = home / "Library/Application Support/Claude"
+        account = json.loads((base / "config.json").read_text())["bootSideSessions"][
+            "accountUuid"
+        ]
+        if not re.fullmatch(r"[a-f0-9-]{36}", account):
+            return ""
+        root = base / "claude-code-sessions" / account
+        matches = []
+        for file in root.glob("*/local_*.json"):
+            if file.resolve() != file:
+                continue
+            raw = file.read_bytes()
+            if sid.encode() not in raw:
+                continue
+            item = json.loads(raw)
+            if item.get("cliSessionId") != sid:
+                continue
+            if (
+                item.get("isArchived")
+                or item.get("sessionId") != file.stem
+                or item.get("cwd") != str(cwd)
+            ):
+                return ""
+            mode = item.get("permissionMode")
+            matches.append("manual" if mode == "default" else mode)
+        if not matches:
+            return "Claude · 手动"
+        if len(matches) == 1:
+            return next(
+                (key for key, mode in CLAUDE_MODES.items() if mode == matches[0]), ""
+            )
+    except (
+        EngineError,
+        sqlite3.Error,
+        OSError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        ValueError,
+    ):
+        pass
+    return ""
+
+
+def command(e, sid, write, *, takeover=False, policy=""):
     if e == "C":
         args = [
             "codex",
@@ -28,11 +110,10 @@ def command(e, sid, write, *, takeover=False):
             "features.default_mode_request_user_input=true",
             "-c",
             "notify=[]",
-            "-c",
-            "features.hooks=false",
-            "-c",
-            'web_search="disabled"',
         ]
+        if write and policy == FULL:
+            return args
+        args += ["-c", "features.hooks=false", "-c", 'web_search="disabled"']
         cfg = Path.home() / ".codex/config.toml"
         if cfg.exists():
             settings = tomllib.loads(cfg.read_text())
@@ -42,9 +123,8 @@ def command(e, sid, write, *, takeover=False):
         return args
     # Route every Bash invocation through the host so a revoked takeover stops new commands.
     shell = bool(sid and write and takeover)
-    return [
-        "claude",
-        "-p",
+    mode = CLAUDE_MODES.get(policy) if write or policy == "Claude · 计划" else None
+    restrictions = [
         "--restricted",
         "--strict-mcp-config",
         "--tools",
@@ -52,8 +132,13 @@ def command(e, sid, write, *, takeover=False):
         + (",Write,Edit" if write else "")
         + (",Bash" if shell else ""),
         *(["--settings", '{"permissions":{"ask":["Bash"]}}'] if shell else []),
+    ]
+    return [
+        "claude",
+        "-p",
+        *([] if mode else restrictions),
         "--permission-mode",
-        "manual",
+        mode or "manual",
         "--permission-prompt-tool",
         "stdio",
         "--input-format",
@@ -291,6 +376,32 @@ async def claude_stream(proc, sid, cwd, prompt, write, job):
                     response = dict(
                         behavior="allow", updatedInput={**data, "answers": answers}
                     )
+                elif job.get("takeover") in CLAUDE_MODES:
+                    # Native modes make routine permission decisions. Forward remaining prompts.
+                    preview = json.dumps(data, ensure_ascii=False, indent=2)
+                    if tool in ("Edit", "Write") and len(preview) > 1400:
+                        path = data.get("file_path", "")
+                        detail = data.get("new_string", data.get("content", ""))
+                        preview = json.dumps(
+                            {
+                                "file_path": path,
+                                "preview": detail[:950],
+                                "truncated": True,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    if len(preview) <= 1400:
+                        preview = preview.replace(chr(96), r"\u0060")
+                        q = dict(
+                            question=f"Claude · {tool}\n```json\n{preview}\n```",
+                            approval=True,
+                            native=True,
+                        )
+                        if len(q["question"]) <= 1700 and await job["ask"](q) == [
+                            "允许一次"
+                        ]:
+                            response = dict(behavior="allow", updatedInput=data)
                 elif tool in ("Edit", "Write") and write:
                     if await approve_edit(cwd, job, req):
                         response = dict(behavior="allow", updatedInput=data)
@@ -496,6 +607,7 @@ async def codex(proc, sid, cwd, prompt, write, job):
         capabilities=dict(experimentalApi=True),
     )
     text = ""
+    full = write and job.get("takeover") == FULL
     opening = "thread/resume" if sid else "thread/start"
     request_id = 2
     async for d in receive(proc):
@@ -526,7 +638,11 @@ async def codex(proc, sid, cwd, prompt, write, job):
                 await put(proc, dict(method="initialized"))
                 opts = dict(
                     cwd=str(cwd),
-                    sandbox="workspace-write" if write else "read-only",
+                    sandbox="danger-full-access"
+                    if full
+                    else "workspace-write"
+                    if write
+                    else "read-only",
                     approvalPolicy="never",
                     developerInstructions=GUIDE.format(tool="request_user_input")
                     + " For multiple selections prefix the question with [多选] and treat the returned answers as a list.",
@@ -540,7 +656,9 @@ async def codex(proc, sid, cwd, prompt, write, job):
                     raise EngineError("返回的会话与原会话不一致，未提交任务。")
                 sid = result_id
                 policy = dict(type="readOnly", networkAccess=False)
-                if write:
+                if full:
+                    policy = dict(type="dangerFullAccess")
+                elif write:
                     policy.update(
                         type="workspaceWrite",
                         writableRoots=[str(cwd)],
@@ -902,9 +1020,15 @@ async def side_answer(engine, context, question):
 async def turn(e, sid, cwd, prompt, write, job):
     if e == "A" and sid:
         check_claude_available(sid)
+    policy = job.get("takeover", "")
+    if policy == FULL or policy in CLAUDE_MODES:
+        if await aio.to_thread(desktop_policy, e, sid, cwd) != policy:
+            raise EngineError("桌面权限已变化，未提交。请重新进入原会话。")
     env = engine_env()
     proc = await aio.create_subprocess_exec(
-        *command(e, sid, write, takeover=e == "A" and active_takeover(job)),
+        *command(
+            e, sid, write, takeover=e == "A" and active_takeover(job), policy=policy
+        ),
         cwd=cwd,
         env=env,
         stdin=aio.subprocess.PIPE,

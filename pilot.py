@@ -18,12 +18,15 @@ import review
 import sidebar
 from decisions import Decisions
 from engines import (
+    CLAUDE_MODES,
+    FULL,
     LOCAL_PROJECT,
     ClaudeAuthError,
     EngineError,
     check_claude_available,
     check_claude_login,
     desktop_history,
+    desktop_policy,
     desktop_result,
     idle_desktop_session,
     open_claude_desktop,
@@ -60,6 +63,9 @@ SHORTCUTS = {
     "/claude": "切换到 Claude",
     "/windows": "选择窗口截图",
     "/screen": "全屏截图",
+    "/sync": "Claude 桌面同步",
+    "/sync on": "开启 Claude 桌面同步",
+    "/sync off": "关闭 Claude 桌面同步",
     "/notify": "桌面通知",
     "/notify on": "开启桌面通知",
     "/notify off": "关闭桌面通知",
@@ -81,6 +87,7 @@ SHORTCUT_HELP = """**导航**
 `/codex` 切换到 Codex　`/claude` 切换到 Claude
 
 **任务和截图**
+`/sync` Claude 完成后自动在桌面打开原会话
 `/notify` 桌面任务通知开关
 `/pending` 等待选择　`/status` 任务状态
 `/windows` 选择窗口　`/screen` 截取主屏幕
@@ -211,7 +218,8 @@ def projects(engine="", ordered=False):
         result.update(sidebar.codex(HOME))
     if engine != "C":
         for path, name in sidebar.claude(HOME, ordered).items():
-            result.setdefault(path, name)
+            if path.parent != BASE / "chats":
+                result.setdefault(path, name)
     # Keep desktop ordering once a new workspace appears in the native sidebar.
     local = {}
     for code in [engine] if engine else ENG:
@@ -579,7 +587,13 @@ class Pilot:
             and self.get("writable") == key
             and self.get("takeover")
         ):
-            return ("已接管 · 可写", "")
+            mode = self.get("takeover")
+            return (
+                "当前 · " + mode
+                if mode in CLAUDE_MODES or mode == FULL
+                else "已接管 · 可写",
+                "",
+            )
         label = "接管当前会话（可写）" if current else "接管此会话（可写）"
         return (label, "通知进入 " + key)
 
@@ -627,7 +641,7 @@ class Pilot:
         self.transfers[token] = (now + 180, key, path, worker, task)
         body = (
             safe(title)[:100]
-            + "\n「只追问」保留桌面进程，仅根据近期对话回答。释放会停止该空闲进程并接管，桌面可能断开。接管后 Bash 免确认，可访问项目外文件和网络。按钮 3 分钟内有效。"
+            + "\n「只追问」保留桌面进程，仅根据近期对话回答。释放会停止该空闲进程并接管，桌面可能断开。接管后沿用 Claude 桌面权限，完全访问可操作项目外文件和网络。按钮 3 分钟内有效。"
         )
         if task is not None:
             body += "\n\n刚才的消息：\n" + safe(task)[:300]
@@ -642,6 +656,22 @@ class Pilot:
                 HOME_BUTTON,
             ],
         )
+
+    def sync_enabled(self):
+        return self.get("claude-sync:" + self.owner) != "off"
+
+    async def sync_claude(self, dest, path):
+        # Only hand off the exact transcript after the CLI has exited. Never replay a prompt.
+        row = (await aio.to_thread(catalog)).get(dest)
+        if (
+            not row
+            or row[1] != path
+            or not row[3]
+            or row[3].stem != dest[1:]
+            or not row[3].is_file()
+        ):
+            raise EngineError("原会话记录尚不可用。")
+        await open_claude_desktop(dest[1:], path)
 
     def alerts_enabled(self):
         return self.get("alerts:" + self.owner) == "on"
@@ -835,8 +865,26 @@ class Pilot:
             return await send(
                 "接管当前会话",
                 self.get("label:" + current)
-                + "\n接管后可持续写入。Claude 可免确认执行 Bash，可能访问项目外文件和网络。桌面 Codex 可能有完整文件、网络和插件权限。",
+                + "\n接管后跟随原会话权限。完全访问可操作项目外文件、网络和插件。",
                 [self.takeover_button(current, current=True), HOME_BUTTON],
+            )
+        if cmd in ("Claude 桌面同步", "开启 Claude 桌面同步", "关闭 Claude 桌面同步"):
+            if cmd != "Claude 桌面同步":
+                self.put(
+                    "claude-sync:" + self.owner,
+                    "on" if cmd.startswith("开启") else "off",
+                    float("inf"),
+                )
+            enabled = self.sync_enabled()
+            return await send(
+                "Claude 桌面同步 · " + ("已开启" if enabled else "已关闭"),
+                "开启后，每轮 Claude 正常完成时会在 Mac 上打开原会话，屏幕前的人可能看到内容。桌面占用时，下一条消息可能需要点「释放并发送」。只追问不触发同步。",
+                [
+                    ("关闭自动同步", "关闭 Claude 桌面同步")
+                    if enabled
+                    else ("开启自动同步", "开启 Claude 桌面同步"),
+                    HOME_BUTTON,
+                ],
             )
         if cmd in ("桌面通知", "开启桌面通知", "关闭桌面通知"):
             if cmd != "桌面通知":
@@ -1077,9 +1125,11 @@ class Pilot:
                 groups=[
                     (heading, [len(row) for row in rows]) for heading, rows in sections
                 ],
-                footer="已接管 · 可写，直接发送任务。\n/help 快捷指令 · /last 最近结果"
+                footer="当前权限 · "
+                + self.get("takeover")
+                + "\n/help 快捷指令 · /last 最近结果"
                 if current and self.get("writable") == current and self.get("takeover")
-                else "默认只读，发送「修改 任务内容」申请写入。\n/help 快捷指令 · /last 最近结果",
+                else "当前会话优先沿用桌面权限，未确认时只读。\n/help 快捷指令 · /last 最近结果",
                 update=origin
                 if cmd == "状态"
                 and (
@@ -1278,9 +1328,12 @@ class Pilot:
             self.put("dir:" + target, str(p), 86400)
             label = ENG[e] + " · " + context_name(p)
             self.select(target, p)
+            mode = (
+                await aio.to_thread(desktop_policy, e, "", p) if p != TEST else ""
+            ) or "只读"
             return await send(
                 label,
-                "已就绪，发第一条消息开始新会话。默认只读，输入「修改 任务内容」可申请本轮写入。",
+                "已就绪，发第一条消息开始新会话。权限：" + mode,
                 [new_button(e, p)],
                 target=target,
             )
@@ -1313,6 +1366,12 @@ class Pilot:
                 return await send("未接管", "原会话已变更。")
             if any(j["cwd"] == path for j in self.jobs.values()):
                 return await send("项目忙", "请等待任务结束后重试。")
+            if path != TEST and not await aio.to_thread(
+                desktop_policy, "A", key[1:], path
+            ):
+                return await send(
+                    "未接管", "无法核实 Claude 权限，未释放桌面进程。", [HOME_BUTTON]
+                )
             try:
                 await release_claude(key[1:], path, worker)
                 check_claude_available(key[1:])
@@ -1326,7 +1385,8 @@ class Pilot:
                 )
             if task is None:
                 return await self.dispatch("通知进入 " + key, origin=origin)
-            self.select(key, path, policy="Claude")
+            mode = await aio.to_thread(desktop_policy, "A", key[1:], path)
+            self.select(key, path, policy=mode or ("Claude" if path == TEST else ""))
             return await self.submit(key, key, rows, task, False)
         if cmd.startswith(("查看 ", "继续 ", "进入会话 ", "通知进入 ", "本地接管 ")):
             parts = cmd.split()
@@ -1362,7 +1422,13 @@ class Pilot:
                             check_claude_available(k[1:])
                         except EngineError:
                             return await self.offer_release(k, p, title)
-                        policy = "Claude"
+                        policy = await aio.to_thread(desktop_policy, "A", k[1:], p)
+                        if not policy:
+                            if p != TEST:
+                                raise EngineError(
+                                    "无法确认 Claude 桌面权限，请重新选择会话。"
+                                )
+                            policy = "Claude"
                     else:
                         _, policy = await aio.to_thread(desktop_history, k[1:], p)
                         if policy == "只读":
@@ -1433,10 +1499,15 @@ class Pilot:
                 + ("… " if len(b) > 720 else "")
                 for w, b in hist[-4:]
             )
+            effective = self.access(k, p) if active else ""
+            if active and not effective and p != TEST:
+                effective = await aio.to_thread(desktop_policy, k[0], k[1:], p)
             return await send(
                 label + " · " + datetime.fromtimestamp(ts).strftime("%m/%d %H:%M"),
                 (
-                    "已接管 · 普通文件修改、编译、测试和 Bash 免确认。命令可能访问项目外文件和网络。切换、退出或闲置 30 分钟后结束接管。\n\n"
+                    f"当前权限 · {effective}。发送任务时会重新核对。\n\n"
+                    if effective in (*CLAUDE_MODES, FULL, "项目可写", "只读")
+                    else "已接管 · 普通文件修改、编译、测试和 Bash 免确认。命令可能访问项目外文件和网络。切换、退出或闲置 30 分钟后结束接管。\n\n"
                     if active and self.access(k, p) == "Claude"
                     else "已接管 · 可写。直接发送任务，切换、退出或闲置 30 分钟后结束接管。\n\n"
                     if active and self.access(k, p)
@@ -1449,8 +1520,8 @@ class Pilot:
                 + "**\n\n"
                 + (preview or "暂无可显示的历史消息。")
                 + (
-                    "\n\n接管后沿用桌面权限，可能有完整文件、网络和插件访问权限。"
-                    if k.startswith("C") and not self.access(k, p)
+                    "\n\n完全访问可操作项目外文件、网络和插件。"
+                    if effective in (FULL, "Claude · 完整访问")
                     else ""
                 ),
                 buttons,
@@ -1502,7 +1573,16 @@ class Pilot:
         if cmd == "文件" or cmd.startswith("取件 "):
             return await self.files(p, target, cmd)
         policy = self.access(target, p) if target == current else ""
-        if policy and policy != LOCAL_PROJECT and e == "C":
+        if target == current and p != TEST and policy != LOCAL_PROJECT:
+            live = await aio.to_thread(desktop_policy, e, sid, p)
+            if (policy in CLAUDE_MODES or policy == "Claude") and not live:
+                self.select(target, p, policy="")
+                return await send(
+                    "桌面权限未确认", "本条未提交，请检查原会话。", [HOME_BUTTON]
+                )
+            if live in CLAUDE_MODES or (not policy and live in (FULL, "项目可写")):
+                policy = live
+        if policy and policy != LOCAL_PROJECT and e == "C" and sid:
             try:
                 _, live = await aio.to_thread(desktop_history, sid, p)
             except (EngineError, OSError, sqlite3.Error):
@@ -1515,10 +1595,11 @@ class Pilot:
                     [("重新接管（可写）", "通知进入 " + target), HOME_BUTTON],
                 )
         if policy:
-            write = True
+            write = policy != "Claude · 计划"
             cmd = cmd.removeprefix("修改 ")
         if target in self.jobs or any(
-            j["cwd"] == p and (write or j["write"]) for j in self.jobs.values()
+            j.get("sync_dest") == target or (j["cwd"] == p and (write or j["write"]))
+            for j in self.jobs.values()
         ):
             return await send("项目忙", "请等当前任务结束或先停止。")
         label = ENG[e] + " · " + context_name(p)
@@ -1556,7 +1637,9 @@ class Pilot:
             label,
             "已接收 · "
             + (
-                "已接管 · 可写"
+                policy
+                if policy in CLAUDE_MODES or policy == FULL
+                else "已接管 · 可写"
                 if policy
                 else "本轮允许写入"
                 if write
@@ -1673,6 +1756,11 @@ class Pilot:
             job["claude_access"] = lambda: self.access(target, p) == "Claude"
 
         async def ask(question):
+            if (
+                question.get("native")
+                and safe(question["question"]) != question["question"]
+            ):
+                return ["拒绝"]
             async with job["card_lock"]:
                 return await self.decisions.ask(job, question)
 
@@ -1776,6 +1864,7 @@ class Pilot:
 
         ticker = aio.create_task(notify())
         outcome = "执行失败"
+        sync_note = ""
         dest = key
         try:
             if job.get("resume"):
@@ -1794,6 +1883,23 @@ class Pilot:
                 self.put("alias:" + key, dest, 86400)
             self.put("label:" + dest, job["label"], 86400)
             outcome = "已完成"
+            if e == "A" and p != TEST and desktop_buttons(dest) and self.sync_enabled():
+                job["stage"] = "任务已完成，正在打开 Claude 桌面原会话"
+                job["sync_dest"] = dest
+                try:
+                    async with aio.timeout(18):
+                        await self.sync_claude(dest, p)
+                except (Exception, aio.CancelledError) as error:
+                    # Desktop availability must never turn a completed task into a failure.
+                    print(
+                        "Claude desktop sync unconfirmed",
+                        type(error).__name__,
+                        flush=True,
+                    )
+                    outcome += " · 桌面待确认"
+                    sync_note = "\n\n---\n未确认桌面端已打开。可点「在 Claude 桌面端继续」重试，无需重发任务。"
+                else:
+                    outcome += " · 桌面已打开"
         except (TimeoutError, aio.CancelledError) as err:
             if job.get("withdrawn"):
                 outcome = "已撤回"
@@ -1833,6 +1939,7 @@ class Pilot:
         parts = rendering.pages(
             body[:16000]
             + ("\n\n… 余下内容请查看本机会话。" if len(body) > 16000 else "")
+            + sync_note
         )
         self.put(
             "latest:" + self.chat,

@@ -48,7 +48,11 @@ class Decisions:
             lines.append("引用本卡回复自定义内容，或发「回答 " + key + " 内容」。")
             buttons.append(("选择窗口截图", "选择画面"))
         else:
-            lines.append("仅限本次文件操作。请点击按钮确认。")
+            lines.append(
+                "仅限本次工具调用，请核对后确认。"
+                if q.get("native")
+                else "仅限本次文件操作。请点击按钮确认。"
+            )
         buttons.append(("停止任务", prefix + "stop"))
         lines.append(
             "任务 "

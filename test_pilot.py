@@ -547,6 +547,139 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await engines.release_claude("test", pilot.TEST, (123, "start", 1))
             kill.assert_not_called()
 
+    def test_permissions_from_desktop_records(self):
+        import json
+        import sqlite3
+
+        import engines
+
+        account = "12345678-1234-1234-1234-123456789012"
+        sid = "23456789-1234-1234-1234-123456789012"
+        base = pilot.BASE / "Library/Application Support/Claude"
+        sessions = base / "claude-code-sessions" / account / "profile"
+        sessions.mkdir(parents=True)
+        (base / "config.json").write_text(
+            json.dumps({"bootSideSessions": {"accountUuid": account}})
+        )
+        file = sessions / "local_example.json"
+        with patch.object(Path, "home", return_value=pilot.BASE):
+            for mode, cli in [
+                ("auto", "auto"),
+                ("acceptEdits", "acceptEdits"),
+                ("default", "manual"),
+                ("plan", "plan"),
+                ("bypassPermissions", "bypassPermissions"),
+            ]:
+                file.write_text(
+                    json.dumps(
+                        dict(
+                            cliSessionId=sid,
+                            sessionId=file.stem,
+                            cwd=str(pilot.TEST),
+                            permissionMode=mode,
+                        )
+                    )
+                )
+                policy = engines.desktop_policy("A", sid, pilot.TEST)
+                args = engines.command("A", sid, True, policy=policy)
+                self.assertEqual(args[args.index("--permission-mode") + 1], cli)
+                self.assertNotIn("--restricted", args)
+                self.assertFalse(engines.desktop_policy("A", sid, pilot.BASE))
+            self.assertNotIn("bypassPermissions", engines.side_command("A"))
+            self.assertEqual(
+                engines.desktop_policy("A", "", pilot.TEST), "Claude · 手动"
+            )
+            base = pilot.BASE / ".codex"
+            base.mkdir()
+            db = sqlite3.connect(base / ".codex-global-state.sqlite")
+            self.addCleanup(db.close)
+            db.execute("create table settings(key,value)")
+            db.execute(
+                "insert into settings values(?,?)",
+                (
+                    "permission-selection-by-host-id:local",
+                    json.dumps({"kind": "agent-mode", "agentMode": "full-access"}),
+                ),
+            )
+            db.commit()
+            self.assertEqual(engines.desktop_policy("C", "", pilot.TEST), engines.FULL)
+            self.assertFalse(engines.desktop_policy("C", "missing", pilot.TEST))
+
+    async def test_codex_desktop_policy_on_start_resume_and_turn(self):
+        import engines
+
+        async def events(proc):
+            yield {"id": 1, "result": {}}
+            yield {"id": 2, "result": {"thread": {"id": "original"}}}
+            yield {
+                "method": "turn/completed",
+                "params": {"turn": {"status": "completed"}},
+            }
+
+        for sid in ("", "original"):
+            for grant, write, sandbox, kind in [
+                (engines.FULL, True, "danger-full-access", "dangerFullAccess"),
+                (engines.LOCAL_PROJECT, True, "workspace-write", "workspaceWrite"),
+                ("", False, "read-only", "readOnly"),
+            ]:
+                with (
+                    patch.object(engines, "receive", events),
+                    patch.object(engines, "put") as put,
+                ):
+                    await engines.codex(
+                        None, sid, pilot.TEST, "hello", write, {"takeover": grant}
+                    )
+                    requests = {
+                        c.args[1]["method"]: c.args[1].get("params")
+                        for c in put.await_args_list
+                    }
+                    self.assertEqual(
+                        requests["thread/resume" if sid else "thread/start"]["sandbox"],
+                        sandbox,
+                    )
+                    self.assertEqual(
+                        requests["turn/start"]["sandboxPolicy"]["type"], kind
+                    )
+                    if grant == engines.FULL:
+                        self.assertEqual(
+                            requests["turn/start"]["sandboxPolicy"],
+                            {"type": "dangerFullAccess"},
+                        )
+
+    async def test_no_full_access_after_downgrade(self):
+        import engines
+
+        with (
+            patch.object(engines, "desktop_policy", return_value="只读"),
+            patch.object(engines.aio, "create_subprocess_exec") as spawn,
+        ):
+            with self.assertRaisesRegex(engines.EngineError, "权限已变化"):
+                await engines.turn(
+                    "C", "1", pilot.TEST, "test", True, dict(takeover=engines.FULL)
+                )
+            spawn.assert_not_called()
+
+    async def test_focused_session_uses_desktop_permission(self):
+        for key, policy in [
+            ("Cnew1", pilot.FULL),
+            ("C1", pilot.FULL),
+            ("A1", "Claude · Auto"),
+            ("A1", "Claude · 计划"),
+        ]:
+            self.bot.select(key, pilot.BASE, policy="")
+            rows = {key: (1, pilot.BASE, "test", None)}
+            with (
+                patch.object(pilot, "projects", return_value={pilot.BASE: "project"}),
+                patch.object(pilot, "desktop_policy", return_value=policy),
+                patch.object(pilot, "desktop_history", return_value=(None, policy)),
+                patch.object(pilot, "check_claude_available"),
+                patch.object(self.bot, "start_job") as start,
+            ):
+                await self.bot.submit(key, key, rows, "hello", False)
+                self.assertEqual(start.call_args.kwargs["takeover"], policy)
+                self.assertEqual(start.call_args.args[5], policy != "Claude · 计划")
+                self.assertIn(policy, self.bot.send.await_args.args[1])
+
     async def test_desktop_takeover_confirms_once(self):
         import engines
 
@@ -736,6 +869,92 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         await self.bot.decisions.route("决策 " + key + " 1", "", "new")
         self.assertEqual(await asyncio.wait_for(task, 1), ["X"])
+
+    async def test_auto_sync_first_turn_and_reply_use_same_claude_session(self):
+        sid = "12345678-1234-1234-1234-123456789012"
+        dest = "A" + sid
+        file = pilot.BASE / (sid + ".jsonl")
+        file.touch()
+        rows = {dest: (100, pilot.BASE, "Title", file)}
+        self.bot.select("Anew", pilot.BASE)
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "open_claude_desktop") as handoff,
+            patch.object(pilot, "run", return_value=(dest, "完成内容")) as run,
+        ):
+            for key in ("Anew", dest):
+                self.bot.start_job(
+                    key,
+                    "A",
+                    "" if key == "Anew" else sid,
+                    pilot.BASE,
+                    "问题",
+                    False,
+                    "Claude",
+                    "job",
+                    "mid",
+                )
+                await self.bot.jobs[key]["task"]
+                self.assertEqual(self.bot.get("focus"), dest)
+                self.assertIn("桌面已打开", self.bot.send.await_args.args[0])
+                self.assertEqual(self.bot.send.await_args.args[1], "完成内容")
+                handoff.assert_awaited_with(sid, pilot.BASE)
+            self.assertEqual(handoff.await_count, 2)
+            self.assertEqual(run.await_count, 2)
+            await self.bot.dispatch(pilot.shortcut("/sync off"))
+            self.assertFalse(self.bot.sync_enabled())
+            self.bot.start_job(
+                dest, "A", sid, pilot.BASE, "再问", False, "Claude", "job", "mid"
+            )
+            await self.bot.jobs[dest]["task"]
+            self.assertEqual(handoff.await_count, 2)
+            await self.bot.dispatch(pilot.shortcut("/sync on"))
+            self.assertTrue(self.bot.sync_enabled())
+            handoff.side_effect = TimeoutError
+            self.bot.start_job(
+                dest, "A", sid, pilot.BASE, "再问", False, "Claude", "job", "mid"
+            )
+            await self.bot.jobs[dest]["task"]
+            args = self.bot.send.await_args.args
+            self.assertIn("已完成 · 桌面待确认", args[0])
+            self.assertIn("完成内容", args[1])
+            self.assertIn("无需重发任务", args[1])
+            self.assertEqual(run.await_count, 4)
+            run.side_effect = pilot.EngineError("failed")
+            self.bot.start_job(
+                dest, "A", sid, pilot.BASE, "再问", False, "Claude", "job", "mid"
+            )
+            await self.bot.jobs[dest]["task"]
+            self.assertEqual(handoff.await_count, 3)
+
+    async def test_auto_sync_rejects_mismatched_project_or_transcript(self):
+        sid = "12345678-1234-1234-1234-123456789012"
+        file = pilot.BASE / (sid + ".jsonl")
+        file.touch()
+        rows = {"A" + sid: (1, pilot.BASE, "Title", file)}
+        with (
+            patch.object(pilot, "catalog", return_value=rows),
+            patch.object(pilot, "open_claude_desktop") as handoff,
+        ):
+            with self.assertRaises(pilot.EngineError):
+                await self.bot.sync_claude("A" + sid, pilot.TEST)
+            file.unlink()
+            with self.assertRaises(pilot.EngineError):
+                await self.bot.sync_claude("A" + sid, pilot.BASE)
+            handoff.assert_not_awaited()
+
+    async def test_sync_launch_resumes_without_prompt_or_fork(self):
+        import engines
+
+        sid = "12345678-1234-1234-1234-123456789012"
+        with (
+            patch.object(engines, "claude_owner", side_effect=["", "桌面端"]),
+            patch.object(engines, "launch_desktop", return_value=0) as launch,
+        ):
+            await engines.open_claude_desktop(sid, pilot.TEST)
+            launch.assert_awaited_once_with(
+                pilot.TEST, "claude", "--desktop", "--resume", sid
+            )
 
     async def test_desktop_handoff_target_and_busy(self):
         sid = "12345678-1234-1234-1234-123456789012"
