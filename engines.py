@@ -812,7 +812,7 @@ def desktop_binary(binary, version):
     )
 
 
-def idle_desktop_session(sid, cwd):
+def idle_desktop_session(sid, cwd, *, wait_for_stable=False):
     """Check a single macOS Claude Desktop worker, including PID reuse."""
     matches = []
     for file in (Path.home() / ".claude/sessions").glob("[0-9]*.json"):
@@ -844,12 +844,19 @@ def idle_desktop_session(sid, cwd):
     ):
         raise EngineError("占用进程不是该项目的 Claude 桌面会话，未释放。")
     stamp = item.get("statusUpdatedAt")
-    if (
-        item.get("status") != "idle"
-        or not isinstance(stamp, int)
-        or time.time() * 1000 - stamp < 3000
-    ):
-        raise EngineError("Claude 还在执行、等待选择或刚结束。请等会话空闲后重试。")
+    if item.get("status") != "idle" or type(stamp) is not int or stamp <= 0:
+        raise EngineError("Claude 正在执行、等待选择或状态不明。请等会话空闲后重试。")
+    age = time.time() * 1000 - stamp
+    if age < 3000:
+        if not wait_for_stable or age < 0:
+            raise EngineError("Claude 刚结束或时间信息异常，请稍后重试。")
+        # A reply can arrive immediately after Desktop warms a synced session.
+        # Only wait for an already-idle worker, never queue behind a running turn.
+        time.sleep((3000 - age) / 1000 + 0.05)
+        worker = idle_desktop_session(sid, cwd)
+        if worker != (item["pid"], item.get("procStart"), stamp):
+            raise EngineError("Claude 桌面状态已变化，未释放。")
+        return worker
     pid = item["pid"]
     try:
         info = (

@@ -312,12 +312,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         (sessions / "55.json").write_text(json.dumps(item))
         parent = "/Applications/Claude.app/Contents/Helpers/disclaimer"
 
-        def check(binary, start=stamp, launcher=parent):
+        def check(binary, start=stamp, launcher=parent, **kwargs):
             info = f"{os.getuid()} 54 {start} {binary}"
             with patch.object(
                 engines.subprocess, "check_output", side_effect=[info, launcher]
             ):
-                return engines.idle_desktop_session("sid", pilot.TEST)
+                return engines.idle_desktop_session("sid", pilot.TEST, **kwargs)
 
         with (
             patch.object(Path, "home", return_value=home),
@@ -336,6 +336,25 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     "claude-code-fixed/a",
                     "claude-code/2.1.358/2e91923ba1d1",
                 ):
+                    record = sessions / "55.json"
+                    record.write_text(json.dumps(dict(item, statusUpdatedAt=100000)))
+                    with (
+                        patch.object(engines.time, "time", side_effect=[100.1, 103.2]),
+                        patch.object(engines.time, "sleep") as sleep,
+                    ):
+                        self.assertEqual(
+                            check(binary, wait_for_stable=True), (55, stamp, 100000)
+                        )
+                        sleep.assert_called_once()
+                    for status in ("running", "waiting", "unknown"):
+                        record.write_text(json.dumps(dict(item, status=status)))
+                        with (
+                            patch.object(engines.time, "sleep") as sleep,
+                            self.assertRaises(engines.EngineError),
+                        ):
+                            check(binary, wait_for_stable=True)
+                        sleep.assert_not_called()
+                    record.write_text(json.dumps(item))
                     self.assertEqual(check(binary), (55, stamp, 1))
                     with self.assertRaises(engines.EngineError):
                         check(binary, launcher="/tmp/disclaimer")
@@ -501,11 +520,81 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(pilot.LOGIN_BUTTON, self.bot.send.await_args.args[2])
         self.assertIn("claude auth login", self.bot.send.await_args.args[1])
 
-    async def test_claude_release_and_send_once(self):
+    async def test_claude_auto_release_and_send_once(self):
+        key = "Atest"
+        file = pilot.BASE / "test.jsonl"
+        file.touch()
+        self.bot.select(key, pilot.BASE)
+        event = {**self.event, "content": "更新文档"}
+        with (
+            patch.object(pilot, "projects", return_value={pilot.BASE: "Project"}),
+            patch.object(
+                pilot, "catalog", return_value={key: (1, pilot.BASE, "Title", file)}
+            ),
+            patch.object(pilot, "desktop_policy", return_value="Claude · Auto"),
+            patch.object(
+                pilot,
+                "check_claude_available",
+                side_effect=[pilot.EngineError("busy"), None],
+            ),
+            patch.object(
+                pilot, "idle_desktop_session", return_value=(123, "start", 1)
+            ) as idle,
+            patch.object(pilot, "release_claude", new_callable=AsyncMock) as release,
+            patch.object(
+                pilot, "run", new_callable=AsyncMock, return_value=(key, "ok")
+            ) as run,
+        ):
+            await self.bot.event(event)
+            await self.bot.jobs[key]["task"]
+            await self.bot.event(event)
+            idle.assert_called_once_with("test", pilot.BASE, wait_for_stable=True)
+            release.assert_awaited_once_with("test", pilot.BASE, (123, "start", 1))
+            run.assert_awaited_once()
+            self.assertEqual(
+                run.await_args.args[:5], ("A", "test", pilot.BASE, "更新文档", True)
+            )
+            self.assertEqual(run.await_args.args[5]["takeover"], "Claude · Auto")
+            self.assertNotIn("释放并发送", str(self.bot.send.await_args_list))
+
+    async def test_claude_auto_release_refuses_busy_or_permission_change(self):
+        key = "Atest"
+        file = pilot.BASE / "test.jsonl"
+        file.touch()
+        self.bot.select(key, pilot.BASE)
+        with (
+            patch.object(pilot, "projects", return_value={pilot.BASE: "Project"}),
+            patch.object(
+                pilot, "catalog", return_value={key: (1, pilot.BASE, "Title", file)}
+            ),
+            patch.object(
+                pilot,
+                "desktop_policy",
+                side_effect=["Claude · Auto", "Claude · Auto", "Claude · 计划"],
+            ),
+            patch.object(
+                pilot, "check_claude_available", side_effect=pilot.EngineError("busy")
+            ),
+            patch.object(
+                pilot,
+                "idle_desktop_session",
+                side_effect=[pilot.EngineError("正在执行"), (123, "start", 1)],
+            ),
+            patch.object(pilot, "release_claude", new_callable=AsyncMock) as release,
+        ):
+            for reason in ("正在执行", "权限已变化"):
+                await self.bot.dispatch("更新文档")
+                self.assertIn(reason, self.bot.send.await_args.args[1])
+                self.assertEqual(self.bot.get("focus"), key)
+                self.assertFalse(self.bot.jobs)
+                release.assert_not_called()
+
+    async def test_claude_other_session_requires_release_button(self):
         key = "Atest"
         file = pilot.TEST / "test.jsonl"
         file.touch()
-        self.bot.select(key, pilot.TEST)
+        self.bot.select("Cother", pilot.TEST)
+        self.bot.put("other-card", key)
         with (
             patch.object(
                 pilot, "catalog", return_value={key: (1, pilot.TEST, "Title", file)}
@@ -521,7 +610,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 pilot, "run", new_callable=AsyncMock, return_value=(key, "ok")
             ) as run,
         ):
-            await self.bot.dispatch("更新文档")
+            await self.bot.dispatch("更新文档", reply="other-card")
             cmd = dict(self.bot.send.await_args.args[2])["释放并发送"]
             release.assert_not_called()
             run.assert_not_called()

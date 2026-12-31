@@ -619,6 +619,29 @@ class Pilot:
             return False
         return True
 
+    async def release_for_reply(self, key, path, file, policy):
+        """Release only the selected session. The caller submits the original text once."""
+        sid = key[1:]
+        if not file or file.stem != sid or not file.is_file():
+            raise EngineError("原会话记录已失效，未释放。")
+        if any(job["cwd"] == path for job in self.jobs.values()):
+            raise EngineError("项目中还有任务执行，未释放。")
+        worker = await aio.to_thread(
+            idle_desktop_session, sid, path, wait_for_stable=True
+        )
+        if worker:
+            live = await aio.to_thread(desktop_policy, "A", sid, path)
+            if (
+                policy not in CLAUDE_MODES
+                or live != policy
+                or self.get("focus") != key
+                or self.get("dir:" + key) != str(path)
+                or not file.is_file()
+            ):
+                raise EngineError("当前会话、目录或权限已变化，未释放。")
+            await release_claude(sid, path, worker)
+        check_claude_available(sid)
+
     async def offer_release(self, key, path, title, task=None):
         label = "Claude · " + context_name(path)
         try:
@@ -878,7 +901,7 @@ class Pilot:
             enabled = self.sync_enabled()
             return await send(
                 "Claude 桌面同步 · " + ("已开启" if enabled else "已关闭"),
-                "开启后，每轮 Claude 正常完成时会在 Mac 上打开原会话，屏幕前的人可能看到内容。桌面占用时，下一条消息可能需要点「释放并发送」。只追问不触发同步。",
+                "开启后，每轮 Claude 正常完成时会在 Mac 上打开原会话，屏幕前的人可能看到内容。继续发消息时会自动释放当前会话的空闲桌面进程。只追问不释放，也不触发同步。",
                 [
                     ("关闭自动同步", "关闭 Claude 桌面同步")
                     if enabled
@@ -1609,9 +1632,25 @@ class Pilot:
             try:
                 check_claude_available(sid)
             except EngineError:
-                return await self.offer_release(
-                    target, p, rows[target][2], cmd.removeprefix("修改 ")
-                )
+                if target != current:
+                    return await self.offer_release(
+                        target, p, rows[target][2], cmd.removeprefix("修改 ")
+                    )
+                try:
+                    await self.release_for_reply(target, p, rows[target][3], policy)
+                except ClaudeAuthError as exc:
+                    return await self.login_blocked(target, exc)
+                except (EngineError, OSError) as exc:
+                    reason = (
+                        str(exc)
+                        if isinstance(exc, EngineError)
+                        else "无法确认桌面进程状态。"
+                    )
+                    return await send(
+                        label + " · 未发送",
+                        reason + " 消息未提交，请稍后重发。",
+                        [side_button(target), HOME_BUTTON],
+                    )
         if not write and cmd.startswith("修改 "):
             task = cmd.removeprefix("修改 ")
             if len(cmd) > 900:
